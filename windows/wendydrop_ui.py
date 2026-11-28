@@ -17,10 +17,14 @@ from PySide6.QtCore import (
     QIODevice,
     QObject,
     QPoint,
+    QPointF,
     QPropertyAnimation,
     QRect,
+    QRegularExpression,
+    QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
     Signal,
     Slot,
 )
@@ -33,7 +37,9 @@ from PySide6.QtGui import (
     QKeyEvent,
     QPainter,
     QPaintEvent,
+    QPen,
     QPixmap,
+    QRegularExpressionValidator,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,6 +50,7 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QPlainTextEdit,
@@ -108,7 +115,7 @@ def format_time(ts: Any) -> str:
     return datetime.now().strftime("%H:%M")
 
 
-def make_qr_pixmap(payload: str, size: int = 232) -> QPixmap:
+def make_qr_pixmap(payload: str, size: int = 210) -> QPixmap:
     """Render a crisp pure-black QR code on a padded pure-white rounded card."""
     qr = qrcode.QRCode(
         version=None,
@@ -149,6 +156,73 @@ def create_app_icon() -> QIcon:
     return QIcon(QPixmap.fromImage(qimg))
 
 
+def make_glyph_pixmap(kind: str, color_hex: str, size: int = 18, angle_deg: float = 0.0) -> QPixmap:
+    """Render crisp monochrome vector glyphs (logo, radar, hotspot, link, phone, pc, chevron, palette)."""
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color_hex)
+    pen = QPen(col, max(1.6, size * 0.095), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+
+    if kind == "logo":
+        cx, cy = size / 2.0, size * 0.48
+        p.setBrush(col)
+        p.drawEllipse(QPoint(int(cx), int(cy)), max(2, int(size * 0.09)), max(2, int(size * 0.09)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        r1 = int(size * 0.22)
+        p.drawArc(int(cx - r1), int(cy - r1), r1 * 2, r1 * 2, -45 * 16, 90 * 16)
+        p.drawArc(int(cx - r1), int(cy - r1), r1 * 2, r1 * 2, 135 * 16, 90 * 16)
+        r2 = int(size * 0.36)
+        p.drawArc(int(cx - r2), int(cy - r2), r2 * 2, r2 * 2, -40 * 16, 80 * 16)
+        p.drawArc(int(cx - r2), int(cy - r2), r2 * 2, r2 * 2, 140 * 16, 80 * 16)
+        p.drawLine(int(cx), int(cy + size * 0.14), int(cx), int(size * 0.84))
+    elif kind == "palette":
+        m = int(size * 0.12)
+        d = size - m * 2
+        p.drawArc(m, m, d, d, 0, 315 * 16)
+        p.setBrush(col)
+        dot_r = max(1, int(size * 0.065))
+        p.drawEllipse(QPoint(int(size * 0.36), int(size * 0.38)), dot_r, dot_r)
+        p.drawEllipse(QPoint(int(size * 0.56), int(size * 0.31)), dot_r, dot_r)
+        p.drawEllipse(QPoint(int(size * 0.67), int(size * 0.49)), dot_r, dot_r)
+        p.drawEllipse(QPoint(int(size * 0.38), int(size * 0.60)), dot_r, dot_r)
+    elif kind == "radar":
+        cx, cy = size / 2.0, size / 2.0
+        p.drawEllipse(int(cx - 2), int(cy - 2), 4, 4)
+        p.drawArc(int(cx - 5), int(cy - 5), 10, 10, 45 * 16, 270 * 16)
+        p.drawArc(int(cx - 8), int(cy - 8), 16, 16, 30 * 16, 300 * 16)
+    elif kind == "hotspot":
+        p.drawRoundedRect(3, 3, 5, 5, 1, 1)
+        p.drawRoundedRect(size - 8, 3, 5, 5, 1, 1)
+        p.drawRoundedRect(3, size - 8, 5, 5, 1, 1)
+        p.drawRoundedRect(size - 8, size - 8, 5, 5, 1, 1)
+    elif kind == "link":
+        p.drawRoundedRect(2, 6, 7, 6, 3, 3)
+        p.drawRoundedRect(size - 9, 6, 7, 6, 3, 3)
+        p.drawLine(7, 9, size - 7, 9)
+    elif kind == "phone":
+        p.drawRoundedRect(4, 2, size - 8, size - 4, 2.5, 2.5)
+        p.drawLine(int(size / 2 - 1), size - 4, int(size / 2 + 1), size - 4)
+    elif kind == "pc":
+        p.drawRoundedRect(2, 3, size - 4, size - 8, 2.0, 2.0)
+        p.drawLine(int(size * 0.35), size - 3, int(size * 0.65), size - 3)
+        p.drawLine(int(size / 2), size - 5, int(size / 2), size - 3)
+    elif kind == "chevron":
+        chev_pen = QPen(col, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(chev_pen)
+        p.translate(size / 2.0, size / 2.0)
+        p.rotate(angle_deg)
+        span = size * 0.24
+        drop = size * 0.13
+        p.drawLine(QPointF(-span, -drop), QPointF(0.0, drop))
+        p.drawLine(QPointF(0.0, drop), QPointF(span, -drop))
+
+    p.end()
+    return pix
+
+
 def open_local_file(path: Path) -> None:
     if path.exists():
         os.startfile(str(path))  # type: ignore[attr-defined]
@@ -157,6 +231,16 @@ def open_local_file(path: Path) -> None:
 def show_in_folder(path: Path) -> None:
     if path.exists():
         subprocess.Popen(["explorer", "/select,", str(path)])
+
+
+def _safe_stop_anim(anim: Optional[QAbstractAnimation]) -> None:
+    if anim is None:
+        return
+    try:
+        if anim.state() != QAbstractAnimation.State.Stopped:
+            anim.stop()
+    except RuntimeError:
+        pass
 
 
 def animate_widget_fade_in(
@@ -210,13 +294,37 @@ def _sub_text_rgba(text_color: str) -> str:
     return hex_to_rgba(text_color, 0.72)
 
 
+def _is_default_matte(cfg: ThemeConfig) -> bool:
+    return cfg.card_color.upper() in ("#050505", "#1C1E21")
+
+
+def _block_bg_qss(cfg: ThemeConfig, elevated: bool = False) -> str:
+    if _is_default_matte(cfg):
+        top = hex_to_rgba("#232528", cfg.card_alpha)
+        bot = hex_to_rgba("#16181A", cfg.card_alpha)
+        return f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {top}, stop:1 {bot})"
+    if elevated:
+        return _elevated_card_rgba(cfg.card_color, cfg.card_alpha)
+    return hex_to_rgba(cfg.card_color, cfg.card_alpha)
+
+
+def _block_hover_qss(cfg: ThemeConfig) -> str:
+    if _is_default_matte(cfg):
+        top = hex_to_rgba("#2B2E32", min(1.0, cfg.card_alpha + 0.06))
+        bot = hex_to_rgba("#1D2023", min(1.0, cfg.card_alpha + 0.06))
+        return f"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {top}, stop:1 {bot})"
+    return _elevated_card_rgba(cfg.card_color, min(1.0, cfg.card_alpha + 0.12))
+
+
 def _elevated_card_rgba(card_color: str, alpha: float) -> str:
     r, g, b = hex_to_rgb(card_color)
     delta = 14 if (r + g + b) < 380 else -18
     return hex_to_rgba(shift_rgb(card_color, delta), alpha)
 
 
-def _border_rgba(text_color: str, strong: bool = False) -> str:
+def _border_rgba(text_color: str, strong: bool = False, cfg: Optional[ThemeConfig] = None) -> str:
+    if cfg is not None and _is_default_matte(cfg):
+        return "#3A3D42"
     return hex_to_rgba(text_color, 0.28 if strong else 0.16)
 
 
@@ -225,9 +333,410 @@ class ServerBridge(QObject):
     remote_bytes_ready = Signal(str, object)
 
 
+class _ClickableHeaderFrame(QFrame):
+    clicked = Signal()
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class CollapsibleSubfolder(QWidget):
+    """Reusable collapsible folder card with smooth 220ms height + 180deg chevron animations."""
+
+    def __init__(
+        self,
+        icon_kind: str,
+        title: str,
+        show_badge: bool = False,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._theme = ThemeConfig()
+        self._icon_kind = icon_kind
+        self.is_expanded = False
+        self._expanded = False
+        self._chevron_angle = 0.0
+        self._height_anim: Optional[QPropertyAnimation] = None
+        self._chev_anim: Optional[QVariantAnimation] = None
+
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        self.header_btn = _ClickableHeaderFrame()
+        self.header_btn.setObjectName("SubfolderHeader")
+        self.header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header_btn.setFixedHeight(56)
+        self.header_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        h_lay = QHBoxLayout(self.header_btn)
+        h_lay.setContentsMargins(16, 0, 16, 0)
+        h_lay.setSpacing(12)
+
+        self.icon_lbl = QLabel()
+        self.icon_lbl.setFixedSize(22, 22)
+        self.icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        h_lay.addWidget(self.icon_lbl)
+
+        self.title_lbl = QLabel(title)
+        self.title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        h_lay.addWidget(self.title_lbl)
+
+        self.count_badge: Optional[QLabel] = None
+        if show_badge:
+            self.count_badge = QLabel("0")
+            self.count_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.count_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            h_lay.addWidget(self.count_badge)
+
+        h_lay.addStretch(1)
+
+        self.chevron_lbl = QLabel()
+        self.chevron_lbl.setFixedSize(24, 24)
+        self.chevron_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.chevron_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        h_lay.addWidget(self.chevron_lbl)
+
+        self.header_btn.clicked.connect(self._on_header_click)
+        root.addWidget(self.header_btn)
+
+        self.content_container = QWidget()
+        self.drawer = self.content_container
+        self.content_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.content_container.setMaximumHeight(0)
+        self.content_container.setVisible(False)
+        self.drawer_layout = QVBoxLayout(self.content_container)
+        self.drawer_layout.setContentsMargins(0, 0, 0, 0)
+        self.drawer_layout.setSpacing(10)
+        root.addWidget(self.content_container)
+
+        self.apply_theme(self._theme)
+
+    def set_badge_count(self, count: int) -> None:
+        if self.count_badge is not None:
+            self.count_badge.setText(str(count))
+
+    def _on_header_click(self) -> None:
+        self.set_expanded(not self.is_expanded)
+
+    def set_expanded(self, expanded: bool) -> None:
+        if self.is_expanded == expanded:
+            return
+        self.is_expanded = expanded
+        self._expanded = expanded
+
+        _safe_stop_anim(self._chev_anim)
+        chev_anim = QVariantAnimation(self)
+        chev_anim.setDuration(ANIM_DURATION_MS)
+        chev_anim.setStartValue(self._chevron_angle)
+        chev_anim.setEndValue(180.0 if expanded else 0.0)
+        chev_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        chev_anim.valueChanged.connect(self._on_chevron_tick)
+
+        def _chev_done() -> None:
+            if self._chev_anim is chev_anim:
+                self._chev_anim = None
+
+        chev_anim.finished.connect(_chev_done)
+        self._chev_anim = chev_anim
+        chev_anim.start()
+
+        old_anim = self._height_anim
+        self._height_anim = None
+        _safe_stop_anim(old_anim)
+
+        if expanded:
+            start_h = max(0, self.content_container.height() if self.content_container.isVisible() else 0)
+            self.content_container.setVisible(True)
+            self.content_container.setMaximumHeight(16777215)
+            self.drawer_layout.activate()
+            self.content_container.adjustSize()
+            target_h = max(
+                54,
+                self.content_container.sizeHint().height(),
+                self.drawer_layout.sizeHint().height(),
+            )
+            self.content_container.setMaximumHeight(start_h)
+        else:
+            target_h = 0
+            start_h = max(0, self.content_container.height())
+
+        anim = QPropertyAnimation(self.content_container, b"maximumHeight", self)
+        anim.setDuration(ANIM_DURATION_MS)
+        anim.setStartValue(start_h)
+        anim.setEndValue(target_h)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _done() -> None:
+            if self._height_anim is not anim:
+                return
+            self._height_anim = None
+            if self.is_expanded:
+                self.content_container.setMaximumHeight(16777215)
+                self.content_container.adjustSize()
+                self.content_container.updateGeometry()
+                self.updateGeometry()
+                if self.parentWidget() is not None:
+                    self.parentWidget().updateGeometry()
+            else:
+                self.content_container.setMaximumHeight(0)
+                self.content_container.setVisible(False)
+                self.content_container.updateGeometry()
+                self.updateGeometry()
+                if self.parentWidget() is not None:
+                    self.parentWidget().updateGeometry()
+
+        anim.finished.connect(_done)
+        self._height_anim = anim
+        anim.start()
+
+    def _on_chevron_tick(self, val: Any) -> None:
+        self._chevron_angle = float(val)
+        self.chevron_lbl.setPixmap(
+            make_glyph_pixmap("chevron", self._theme.text_color, size=24, angle_deg=self._chevron_angle)
+        )
+
+    def apply_theme(self, cfg: ThemeConfig) -> None:
+        self._theme = cfg
+        tc = cfg.text_color
+        bg = _block_bg_qss(cfg)
+        hover_bg = _block_hover_qss(cfg)
+        border = _border_rgba(tc, strong=True, cfg=cfg)
+
+        self.header_btn.setStyleSheet(
+            f"""
+            QFrame#SubfolderHeader {{
+                background: {bg};
+                border: 1px solid {border};
+                border-radius: 16px;
+            }}
+            QFrame#SubfolderHeader:hover {{
+                background: {hover_bg};
+                border-color: {tc};
+            }}
+            """
+        )
+        self.icon_lbl.setPixmap(make_glyph_pixmap(self._icon_kind, tc, size=18))
+        self.icon_lbl.setStyleSheet("border: none; background: transparent;")
+        self.title_lbl.setStyleSheet(
+            f"font-size: 14px; font-weight: 600; color: {tc}; border: none; background: transparent;"
+        )
+        if self.count_badge is not None:
+            self.count_badge.setStyleSheet(
+                f"font-size: 11px; font-weight: 700; color: {tc}; background-color: {hex_to_rgba(tc, 0.14)}; "
+                f"border: 1px solid {border}; border-radius: 9px; padding: 2px 8px;"
+            )
+        self.chevron_lbl.setPixmap(
+            make_glyph_pixmap("chevron", tc, size=24, angle_deg=self._chevron_angle)
+        )
+        self.chevron_lbl.setStyleSheet("border: none; background: transparent;")
+
+
+class NearbyDeviceCard(QFrame):
+    clicked = Signal(dict)
+
+    def __init__(self, device: dict[str, Any], theme: ThemeConfig, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.device = device
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(62)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(12)
+
+        self.icon_lbl = QLabel()
+        self.icon_lbl.setFixedSize(40, 40)
+        self.icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self.icon_lbl)
+
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        self.name_lbl = QLabel(str(device.get("deviceName") or "Устройство"))
+        self.name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        col.addWidget(self.name_lbl)
+
+        self.ip_lbl = QLabel(str(device.get("ip") or ""))
+        self.ip_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        col.addWidget(self.ip_lbl)
+        lay.addLayout(col, 1)
+
+        self.arrow_lbl = QLabel("→")
+        self.arrow_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self.arrow_lbl)
+
+        self.apply_theme(theme)
+
+    def mousePressEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.device)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def apply_theme(self, cfg: ThemeConfig) -> None:
+        tc = cfg.text_color
+        sub = _sub_text_rgba(tc)
+        bg = _block_bg_qss(cfg)
+        hover_bg = _block_hover_qss(cfg)
+        icon_bg = "rgba(0, 0, 0, 0.45)"
+        border = _border_rgba(tc, strong=False, cfg=cfg)
+        kind = "pc" if self.device.get("deviceType") == "windows" else "phone"
+
+        self.setStyleSheet(
+            f"""
+            NearbyDeviceCard {{
+                background: {bg};
+                border: 1px solid {border};
+                border-radius: 12px;
+            }}
+            NearbyDeviceCard:hover {{
+                background: {hover_bg};
+                border-color: {tc};
+            }}
+            """
+        )
+        self.icon_lbl.setPixmap(make_glyph_pixmap(kind, tc, size=18))
+        self.icon_lbl.setStyleSheet(
+            f"background-color: {icon_bg}; border: 1px solid {border}; border-radius: 9px;"
+        )
+        self.name_lbl.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {tc}; border: none; background: transparent;")
+        self.ip_lbl.setStyleSheet(
+            f"font-family: 'Consolas', monospace; font-size: 11px; color: {sub}; border: none; background: transparent;"
+        )
+        self.arrow_lbl.setStyleSheet(f"font-size: 15px; font-weight: 700; color: {tc}; border: none; background: transparent;")
+
+
+class NearbyDevicesPanel(CollapsibleSubfolder):
+    """Subfolder 1: Nearby devices with instant 1-tap connect (no PIN prompt)."""
+
+    connect_requested = Signal(str, int, str, str)  # ip, port, pin, device_name
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        self._devices: list[dict[str, Any]] = []
+        self._cards: list[NearbyDeviceCard] = []
+        super().__init__(icon_kind="radar", title="Устройства рядом", show_badge=False, parent=parent)
+
+        self.cards_container = QWidget()
+        self.cards_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.cards_layout = QVBoxLayout(self.cards_container)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.cards_layout.setSpacing(8)
+        self.drawer_layout.addWidget(self.cards_container)
+
+        self.status_hint_lbl = QLabel()
+        self.status_hint_lbl.setWordWrap(True)
+        self.status_hint_lbl.setVisible(False)
+        self.drawer_layout.addWidget(self.status_hint_lbl)
+
+        self._rebuild_cards()
+        self.apply_theme(self._theme)
+
+    def set_status_message(self, msg: str, is_error: bool = False) -> None:
+        cleaned = (msg or "").strip()
+        if not cleaned:
+            self.status_hint_lbl.setVisible(False)
+            return
+        color = "#FF453A" if is_error else _sub_text_rgba(self._theme.text_color)
+        self.status_hint_lbl.setStyleSheet(
+            f"font-size: 12px; color: {color}; padding: 2px 4px; border: none; background: transparent;"
+        )
+        self.status_hint_lbl.setText(cleaned)
+        self.status_hint_lbl.setVisible(True)
+        if self.is_expanded:
+            self.content_container.setMaximumHeight(16777215)
+            self.content_container.adjustSize()
+            self.content_container.updateGeometry()
+            self.updateGeometry()
+            if self.parentWidget() is not None:
+                self.parentWidget().updateGeometry()
+
+    def set_devices(self, devices: list[dict[str, Any]]) -> None:
+        sig_new = [
+            (str(d.get("ip")), int(d.get("port") or 0), str(d.get("pin") or ""), str(d.get("deviceName") or ""))
+            for d in devices
+        ]
+        sig_old = [
+            (str(d.get("ip")), int(d.get("port") or 0), str(d.get("pin") or ""), str(d.get("deviceName") or ""))
+            for d in self._devices
+        ]
+        if sig_new == sig_old and self._cards:
+            return
+        self._devices = list(devices)
+        self.set_badge_count(len(devices))
+        self._rebuild_cards()
+        if self.is_expanded:
+            self.content_container.setMaximumHeight(16777215)
+            self.content_container.adjustSize()
+            self.content_container.updateGeometry()
+            self.updateGeometry()
+            if self.parentWidget() is not None:
+                self.parentWidget().updateGeometry()
+
+    def _on_card_clicked(self, device: dict[str, Any]) -> None:
+        name = str(device.get("deviceName") or "Устройство")
+        ip = str(device["ip"])
+        self.set_status_message(f"Подключение к {name} ({ip})...", is_error=False)
+        self.connect_requested.emit(
+            ip,
+            int(device["port"]),
+            str(device.get("pin") or ""),
+            name,
+        )
+
+    def _rebuild_cards(self) -> None:
+        self._cards.clear()
+        while self.cards_layout.count() > 0:
+            item = self.cards_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if not self._devices:
+            empty = QFrame()
+            empty.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            e_lay = QHBoxLayout(empty)
+            e_lay.setContentsMargins(16, 14, 16, 14)
+            lbl = QLabel("Поиск устройств в локальной сети...")
+            tc = self._theme.text_color
+            sub = _sub_text_rgba(tc)
+            bg = _block_bg_qss(self._theme)
+            border = _border_rgba(tc, strong=False, cfg=self._theme)
+            empty.setStyleSheet(f"QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 14px; }}")
+            lbl.setStyleSheet(f"font-size: 13px; color: {sub}; border: none; background: transparent;")
+            e_lay.addWidget(lbl)
+            self.cards_layout.addWidget(empty)
+            return
+
+        for dev in self._devices:
+            card = NearbyDeviceCard(dev, self._theme)
+            card.clicked.connect(self._on_card_clicked)
+            self._cards.append(card)
+            self.cards_layout.addWidget(card)
+
+    def apply_theme(self, cfg: ThemeConfig) -> None:
+        super().apply_theme(cfg)
+        if not hasattr(self, "cards_layout"):
+            return
+        for card in self._cards:
+            card.apply_theme(cfg)
+        if not self._devices:
+            self._rebuild_cards()
+
+
 class WaitingPage(QWidget):
     regenerate_requested = Signal()
     customize_requested = Signal()
+    open_host_room_requested = Signal()
+    join_peer_requested = Signal(str, int, str, str)
+    join_pin_requested = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -239,44 +748,104 @@ class WaitingPage(QWidget):
         self._bg_image_path = ""
         self._bg_dim = 0.35
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(32, 28, 32, 28)
-        root.setSpacing(14)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        root.addStretch(1)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.viewport().setStyleSheet("background: transparent;")
+        self.scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
-        # Header
+        self.content = QWidget()
+        self.content.setStyleSheet("background: transparent;")
+        self._content_layout = QVBoxLayout(self.content)
+        self._content_layout.setContentsMargins(24, 20, 24, 28)
+        self._content_layout.setSpacing(12)
+
+        # Header row: 48x48 logo + left-aligned title/subtitle + right-aligned 44x44 customization button
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(14)
+
+        self.logo_box = QFrame()
+        self.logo_box.setFixedSize(48, 48)
+        logo_lay = QHBoxLayout(self.logo_box)
+        logo_lay.setContentsMargins(0, 0, 0, 0)
+        self.logo_icon_lbl = QLabel()
+        self.logo_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo_lay.addWidget(self.logo_icon_lbl)
+        header_row.addWidget(self.logo_box, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
         self.title_label = QLabel("WendyDrop")
-        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(self.title_label)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        title_col.addWidget(self.title_label)
 
-        self.status_label = QLabel("Ожидание подключения главного телефона по Wi-Fi...")
-        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_label = QLabel("Локальный Wi-Fi хаб · Смартфоны и ПК без интернета")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.status_label.setWordWrap(True)
-        root.addWidget(self.status_label)
+        title_col.addWidget(self.status_label)
+        header_row.addLayout(title_col)
 
-        root.addSpacing(8)
+        header_row.addStretch(1)
 
-        # Center Card
+        self.customize_btn = QPushButton()
+        self.customize_btn.setToolTip("Кастомизация")
+        self.customize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.customize_btn.setFixedSize(44, 44)
+        self.customize_btn.setIconSize(QSize(20, 20))
+        self.customize_btn.clicked.connect(self.customize_requested.emit)
+        header_row.addWidget(self.customize_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._content_layout.addLayout(header_row)
+        self._content_layout.addSpacing(4)
+
+        # Subfolder 1: "Устройства рядом" (collapsed by default)
+        self.nearby_panel = NearbyDevicesPanel()
+        self.nearby_panel.connect_requested.connect(self.join_peer_requested.emit)
+        self._content_layout.addWidget(self.nearby_panel)
+
+        # Subfolder 2: "Создать сессию" (collapsed by default)
+        self.create_folder = CollapsibleSubfolder(icon_kind="hotspot", title="Создать сессию", show_badge=False)
+        self._build_create_folder_contents()
+        self._content_layout.addWidget(self.create_folder)
+
+        # Subfolder 3: "Подключиться к комнате" (collapsed by default)
+        self.join_folder = CollapsibleSubfolder(icon_kind="link", title="Подключиться к комнате", show_badge=False)
+        self._build_join_folder_contents()
+        self._content_layout.addWidget(self.join_folder)
+
+        self._content_layout.addStretch(1)
+
+        self.scroll.setWidget(self.content)
+        outer.addWidget(self.scroll)
+
+        self.apply_theme(ThemeConfig())
+        self._update_side_margins()
+
+    def _update_side_margins(self) -> None:
+        vp_w = self.scroll.viewport().width() if self.scroll.viewport().width() > 0 else self.width()
+        side = max(24, (vp_w - 860) // 2) if vp_w > 0 else 24
+        self._content_layout.setContentsMargins(side, 20, side, 28)
+
+    def _build_create_folder_contents(self) -> None:
         self.card = QFrame()
         self.card.setObjectName("WaitingCard")
-        self.card.setMaximumWidth(420)
+        self.card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         card_layout = QVBoxLayout(self.card)
-        card_layout.setContentsMargins(28, 28, 28, 24)
-        card_layout.setSpacing(16)
-        card_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_layout.setContentsMargins(20, 18, 20, 18)
+        card_layout.setSpacing(12)
 
-        self.qr_label = QLabel()
-        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.qr_label.setFixedSize(236, 236)
-        card_layout.addWidget(self.qr_label, 0, Qt.AlignmentFlag.AlignCenter)
-
-        self.pin_caption = QLabel("PIN-КОД ПОДКЛЮЧЕНИЯ")
+        self.pin_caption = QLabel("PIN-КОД СЕССИИ")
         self.pin_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(self.pin_caption)
 
         pin_row = QHBoxLayout()
-        pin_row.setSpacing(12)
+        pin_row.setSpacing(10)
         pin_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.pin_label = QLabel("00000")
@@ -285,11 +854,19 @@ class WaitingPage(QWidget):
 
         self.copy_btn = QPushButton("Копировать")
         self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_btn.setFixedHeight(36)
         self.copy_btn.clicked.connect(self._copy_pin)
         pin_row.addWidget(self.copy_btn)
         card_layout.addLayout(pin_row)
 
-        # Hidden IP badge that retains exact layout height so nothing shifts
+        self.regen_btn = QPushButton("Сгенерировать новый код")
+        self.regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.regen_btn.setFixedHeight(40)
+        self.regen_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.regen_btn.clicked.connect(self.regenerate_requested.emit)
+        card_layout.addWidget(self.regen_btn)
+
+        # Hidden IP badge retaining exact layout height
         self.ip_label = QLabel("Локальный IP: 0.0.0.0:8765")
         self.ip_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ip_sp = self.ip_label.sizePolicy()
@@ -299,36 +876,76 @@ class WaitingPage(QWidget):
         self.ip_label.setVisible(False)
         card_layout.addWidget(self.ip_label)
 
-        self.regen_btn = QPushButton("Сгенерировать новый код")
-        self.regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.regen_btn.clicked.connect(self.regenerate_requested.emit)
-        card_layout.addWidget(self.regen_btn)
+        self.qr_label = QLabel()
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.setFixedSize(214, 214)
+        card_layout.addWidget(self.qr_label, 0, Qt.AlignmentFlag.AlignCenter)
 
-        card_wrap = QHBoxLayout()
-        card_wrap.addStretch(1)
-        card_wrap.addWidget(self.card)
-        card_wrap.addStretch(1)
-        root.addLayout(card_wrap)
+        self.start_session_btn = QPushButton("Запустить сессию")
+        self.start_session_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.start_session_btn.setFixedHeight(44)
+        self.start_session_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.start_session_btn.clicked.connect(self.open_host_room_requested.emit)
+        card_layout.addWidget(self.start_session_btn)
 
-        self.hint_label = QLabel("Сканируйте QR-код в WendyDrop на телефоне или введите 5-значный PIN")
-        self.hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(self.hint_label)
+        self.create_folder.drawer_layout.addWidget(self.card)
 
-        root.addStretch(1)
+    def _build_join_folder_contents(self) -> None:
+        self.join_card = QFrame()
+        self.join_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        j_lay = QVBoxLayout(self.join_card)
+        j_lay.setContentsMargins(18, 16, 18, 16)
+        j_lay.setSpacing(10)
 
-        # Top-right customization button (floating so centered layout stays unshifted)
-        self.customize_btn = QPushButton("⚙", self)
-        self.customize_btn.setToolTip("Кастомизация")
-        self.customize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.customize_btn.setFixedSize(40, 40)
-        self.customize_btn.clicked.connect(self.customize_requested.emit)
-        self.customize_btn.raise_()
+        self.join_desc_lbl = QLabel("Введите 5-значный PIN-код комнаты (например, 20434):")
+        self.join_desc_lbl.setWordWrap(True)
+        j_lay.addWidget(self.join_desc_lbl)
 
-        self.apply_theme(ThemeConfig())
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.pin_join_edit = QLineEdit()
+        self.pin_join_edit.setPlaceholderText("Введите 5-значный PIN")
+        self.pin_join_edit.setMaxLength(5)
+        self.pin_join_edit.setValidator(QRegularExpressionValidator(QRegularExpression(r"^\d{0,5}$"), self.pin_join_edit))
+        self.pin_join_edit.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly)
+        self.pin_join_edit.setFixedHeight(42)
+        self.pin_join_edit.returnPressed.connect(self._on_pin_join)
+        row.addWidget(self.pin_join_edit, 1)
+
+        self.manual_join_btn = QPushButton("Подключиться")
+        self.manual_join_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.manual_join_btn.setFixedHeight(42)
+        self.manual_join_btn.clicked.connect(self._on_pin_join)
+        row.addWidget(self.manual_join_btn)
+        j_lay.addLayout(row)
+
+        self.manual_error_lbl = QLabel()
+        self.manual_error_lbl.setVisible(False)
+        j_lay.addWidget(self.manual_error_lbl)
+
+        self.join_folder.drawer_layout.addWidget(self.join_card)
+
+    def _on_pin_join(self) -> None:
+        pin = "".join(ch for ch in self.pin_join_edit.text().strip() if ch.isdigit())[:5]
+        if len(pin) != 5:
+            self.manual_error_lbl.setText("Введите 5-значный PIN-код")
+            self.manual_error_lbl.setVisible(True)
+            return
+        self.manual_error_lbl.setVisible(False)
+        self.join_pin_requested.emit(pin)
+
+    def show_connect_error(self, msg: str) -> None:
+        self.manual_error_lbl.setText(msg)
+        self.manual_error_lbl.setVisible(True)
+        self.nearby_panel.set_status_message(msg, is_error=True)
+
+    def clear_connect_status(self) -> None:
+        self.manual_error_lbl.setVisible(False)
+        self.nearby_panel.set_status_message("")
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
-        self.customize_btn.move(self.width() - self.customize_btn.width() - 18, 16)
+        self._update_side_margins()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         _paint_background(self, self._bg_color, self._bg_pixmap, self._bg_dim)
@@ -343,22 +960,33 @@ class WaitingPage(QWidget):
         tc = cfg.text_color
         sub = _sub_text_rgba(tc)
         card_rgba = hex_to_rgba(cfg.card_color, cfg.card_alpha)
-        btn_rgba = _elevated_card_rgba(cfg.card_color, cfg.card_alpha)
-        btn_hover = _elevated_card_rgba(cfg.card_color, min(1.0, cfg.card_alpha + 0.12))
-        border_col = _border_rgba(tc, strong=False)
-        border_strong = _border_rgba(tc, strong=True)
+        btn_bg = _block_bg_qss(cfg)
+        btn_hover = _block_hover_qss(cfg)
+        border_col = _border_rgba(tc, strong=False, cfg=cfg)
+        border_strong = _border_rgba(tc, strong=True, cfg=cfg)
+        inv_text = "#000000" if tc.upper() != "#000000" else "#FFFFFF"
+
+        self.nearby_panel.apply_theme(cfg)
+        self.create_folder.apply_theme(cfg)
+        self.join_folder.apply_theme(cfg)
+
+        self.logo_box.setStyleSheet(
+            f"QFrame {{ background: {btn_bg}; border: 1px solid {border_strong}; border-radius: 14px; }}"
+        )
+        self.logo_icon_lbl.setPixmap(make_glyph_pixmap("logo", tc, size=26))
+        self.logo_icon_lbl.setStyleSheet("border: none; background: transparent;")
 
         self.title_label.setStyleSheet(
-            f"font-size: 30px; font-weight: 700; color: {tc}; letter-spacing: 0.5px; background: transparent;"
+            f"font-size: 26px; font-weight: 700; color: {tc}; letter-spacing: 0.3px; background: transparent;"
         )
-        self.status_label.setStyleSheet(f"font-size: 14px; color: {sub}; background: transparent;")
-        self.hint_label.setStyleSheet(f"font-size: 12px; color: {sub}; background: transparent;")
+        self.status_label.setStyleSheet(f"font-size: 12px; color: {sub}; background: transparent;")
+
         self.card.setStyleSheet(
             f"""
             QFrame#WaitingCard {{
                 background-color: {card_rgba};
                 border: 1px solid {border_col};
-                border-radius: 20px;
+                border-radius: 16px;
             }}
             """
         )
@@ -366,57 +994,58 @@ class WaitingPage(QWidget):
             f"font-size: 11px; font-weight: 600; color: {sub}; letter-spacing: 1.4px; background: transparent;"
         )
         self.pin_label.setStyleSheet(
-            f"font-family: 'Consolas', 'Cascadia Mono', monospace; font-size: 36px; font-weight: 700; "
+            f"font-family: 'Consolas', 'Cascadia Mono', monospace; font-size: 32px; font-weight: 700; "
             f"color: {tc}; letter-spacing: 6px; background: transparent;"
         )
         self.ip_label.setStyleSheet(
-            f"font-size: 13px; color: {sub}; background-color: {btn_rgba}; border-radius: 8px; padding: 6px 12px;"
+            f"font-size: 13px; color: {sub}; background-color: transparent; border-radius: 8px; padding: 4px 10px;"
         )
-        self.copy_btn.setStyleSheet(
-            f"""
+        btn_style = f"""
             QPushButton {{
-                background-color: {btn_rgba};
+                background: {btn_bg};
                 color: {tc};
-                border: 1px solid {border_col};
+                border: 1px solid {border_strong};
                 border-radius: 10px;
                 padding: 8px 14px;
                 font-size: 13px;
                 font-weight: 600;
             }}
             QPushButton:hover {{
-                background-color: {btn_hover};
+                background: {btn_hover};
                 border-color: {tc};
             }}
-            """
+        """
+        self.copy_btn.setStyleSheet(btn_style)
+        self.regen_btn.setStyleSheet(btn_style)
+        self.start_session_btn.setStyleSheet(btn_style)
+
+        self.join_card.setStyleSheet(
+            f"QFrame {{ background-color: {card_rgba}; border: 1px solid {border_col}; border-radius: 16px; }}"
         )
-        self.regen_btn.setStyleSheet(
-            f"""
-            QPushButton {{
-                background-color: {btn_rgba};
-                color: {tc};
-                border: 1px solid {border_strong};
-                border-radius: 12px;
-                padding: 10px 18px;
-                font-size: 13px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{
-                background-color: {btn_hover};
-                border-color: {tc};
-            }}
-            """
+        self.join_desc_lbl.setStyleSheet(f"font-size: 12px; color: {sub}; border: none; background: transparent;")
+        self.pin_join_edit.setStyleSheet(
+            f"QLineEdit {{ background-color: rgba(0, 0, 0, 0.55); color: {tc}; border: 1px solid {border_strong}; "
+            f"border-radius: 10px; padding: 0 12px; font-family: 'Consolas', monospace; font-size: 15px; font-weight: 600; letter-spacing: 2px; }}"
+            f"QLineEdit:focus {{ border-color: {tc}; }}"
         )
+        self.manual_join_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {tc}; color: {inv_text}; border: none; border-radius: 10px; "
+            f"padding: 0 16px; font-size: 13px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {hex_to_rgba(tc, 0.85)}; }}"
+        )
+        self.manual_error_lbl.setStyleSheet("font-size: 11px; color: #FF453A; border: none; background: transparent;")
+
+        self.customize_btn.setIcon(QIcon(make_glyph_pixmap("palette", tc, size=20)))
         self.customize_btn.setStyleSheet(
             f"""
             QPushButton {{
-                background-color: {btn_rgba};
+                background: {btn_bg};
                 color: {tc};
                 border: 1px solid {border_strong};
                 border-radius: 12px;
-                font-size: 17px;
             }}
             QPushButton:hover {{
-                background-color: {btn_hover};
+                background: {btn_hover};
                 border-color: {tc};
             }}
             """
@@ -426,7 +1055,7 @@ class WaitingPage(QWidget):
     def update_connection_info(self, ip: str, port: int, pin: str, animate: bool = False) -> None:
         self._current_pin = pin
         qr_payload = f"WENDYDROP_PC:{ip}:{port}:{pin}"
-        new_qr = make_qr_pixmap(qr_payload, size=232)
+        new_qr = make_qr_pixmap(qr_payload, size=210)
 
         def _apply() -> None:
             self.pin_label.setText(pin)
@@ -860,7 +1489,6 @@ class ChatPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Header
         self.header = QFrame()
         h_layout = QHBoxLayout(self.header)
         h_layout.setContentsMargins(20, 14, 20, 14)
@@ -871,16 +1499,16 @@ class ChatPage(QWidget):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
-        self.device_label = QLabel("Главный телефон")
+        self.device_label = QLabel("WendyDrop")
         title_col.addWidget(self.device_label)
 
-        self.status_sub_label = QLabel("Подключено")
+        self.status_sub_label = QLabel("Онлайн: 1 • Ожидание подключения")
         title_col.addWidget(self.status_sub_label)
         h_layout.addLayout(title_col)
 
         h_layout.addStretch(1)
 
-        self.participants_btn = QPushButton("Онлайн: 2")
+        self.participants_btn = QPushButton("Онлайн: 1")
         self.participants_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.participants_btn.clicked.connect(self._show_participants_menu)
         h_layout.addWidget(self.participants_btn)
@@ -892,14 +1520,13 @@ class ChatPage(QWidget):
         self.customize_btn.clicked.connect(self.customize_requested.emit)
         h_layout.addWidget(self.customize_btn)
 
-        self.disconnect_btn = QPushButton("Отключиться")
+        self.disconnect_btn = QPushButton("Выйти из комнаты")
         self.disconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.disconnect_btn.clicked.connect(self.disconnect_requested.emit)
         h_layout.addWidget(self.disconnect_btn)
 
         root.addWidget(self.header)
 
-        # Feed (transparent so painted background shows cleanly)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -920,7 +1547,6 @@ class ChatPage(QWidget):
         self.scroll.setWidget(self.feed_container)
         root.addWidget(self.scroll, 1)
 
-        # Bottom input bar
         self.bottom_bar = QFrame()
         b_layout = QHBoxLayout(self.bottom_bar)
         b_layout.setContentsMargins(16, 12, 16, 12)
@@ -1135,8 +1761,7 @@ class ChatPage(QWidget):
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def update_header(self, device_name: str, participants: list[Any]) -> None:
-        self.device_label.setText(device_name or "Главный телефон")
+    def update_header(self, device_name: str, participants: list[Any], connected: bool = True) -> None:
         normalized: list[dict[str, Any]] = []
         for p in participants:
             if isinstance(p, dict):
@@ -1146,6 +1771,12 @@ class ChatPage(QWidget):
         self._participants = normalized
         count = max(1, len(normalized))
         self.participants_btn.setText(f"Онлайн: {count}")
+        if connected and count > 1:
+            self.device_label.setText(device_name or "Главный телефон")
+            self.status_sub_label.setText("Подключено")
+        else:
+            self.device_label.setText("WendyDrop")
+            self.status_sub_label.setText("Онлайн: 1 • Ожидание подключения")
 
     def _show_participants_menu(self) -> None:
         menu = QMenu(self)
@@ -1329,7 +1960,6 @@ class CustomizationDialog(QDialog):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
 
-        # 1. Waiting screen background
         w_box, w_lay = self._make_section("Экран ожидания")
         w_img_row = QHBoxLayout()
         w_pick = QPushButton("Выбрать фото...")
@@ -1350,7 +1980,6 @@ class CustomizationDialog(QDialog):
         w_lay.addWidget(self.w_dim_slider)
         root.addWidget(w_box)
 
-        # 2. Chat screen background
         c_box, c_lay = self._make_section("Экран чата")
         c_img_row = QHBoxLayout()
         c_pick = QPushButton("Выбрать фото...")
@@ -1371,7 +2000,6 @@ class CustomizationDialog(QDialog):
         c_lay.addWidget(self.c_dim_slider)
         root.addWidget(c_box)
 
-        # 3. Cards & buttons
         b_box, b_lay = self._make_section("Карточки, кнопки и пузыри")
         b_top = QHBoxLayout()
         b_top.addLayout(self._make_swatches(self.CARD_PRESETS, "card_color"))
@@ -1386,7 +2014,6 @@ class CustomizationDialog(QDialog):
         b_lay.addWidget(self.alpha_slider)
         root.addWidget(b_box)
 
-        # 4. Text color
         t_box, t_lay = self._make_section("Текст и акценты")
         t_top = QHBoxLayout()
         t_top.addLayout(self._make_swatches(self.TEXT_PRESETS, "text_color"))
@@ -1396,7 +2023,6 @@ class CustomizationDialog(QDialog):
         t_lay.addLayout(t_top)
         root.addWidget(t_box)
 
-        # Footer
         foot = QHBoxLayout()
         reset_btn = QPushButton("Сбросить по умолчанию")
         reset_btn.clicked.connect(self._on_reset)
@@ -1548,11 +2174,7 @@ class DropOverlay(QFrame):
         self._animate_to(0.0, show_first=False)
 
     def _animate_to(self, target_opacity: float, show_first: bool) -> None:
-        if self._anim is not None:
-            try:
-                self._anim.stop()
-            except RuntimeError:
-                pass
+        _safe_stop_anim(self._anim)
         if show_first:
             self.setVisible(True)
             self.raise_()
@@ -1565,20 +2187,22 @@ class DropOverlay(QFrame):
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         def _done() -> None:
+            if self._anim is anim:
+                self._anim = None
             if target_opacity <= 0.01:
                 self.setVisible(False)
 
         anim.finished.connect(_done)
         self._anim = anim
-        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        anim.start()
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("WendyDrop")
-        self.setMinimumSize(540, 660)
-        self.resize(740, 780)
+        self.setMinimumSize(560, 720)
+        self.resize(740, 820)
         self.setAcceptDrops(True)
         self.setWindowIcon(create_app_icon())
         self.setStyleSheet(
@@ -1611,6 +2235,9 @@ class MainWindow(QMainWindow):
         self.waiting_page = WaitingPage()
         self.waiting_page.regenerate_requested.connect(self._on_regenerate_pin)
         self.waiting_page.customize_requested.connect(self._open_customization)
+        self.waiting_page.open_host_room_requested.connect(self._on_open_host_room)
+        self.waiting_page.join_peer_requested.connect(self._on_join_nearby)
+        self.waiting_page.join_pin_requested.connect(self._on_join_by_pin)
 
         self.chat_page = ChatPage()
         self.chat_page.disconnect_requested.connect(self._on_disconnect)
@@ -1737,7 +2364,7 @@ class MainWindow(QMainWindow):
         if self.stack.currentWidget() is self.chat_page:
             self._on_send_files(files)
         else:
-            self.waiting_page.status_label.setText("Сначала подключите главный телефон, затем перетащите файлы")
+            self.waiting_page.status_label.setText("Сначала откройте сессию, затем перетащите файлы")
 
     def closeEvent(self, event: Any) -> None:
         self.server.stop()
@@ -1747,6 +2374,19 @@ class MainWindow(QMainWindow):
     def _on_regenerate_pin(self) -> None:
         new_pin = self.server.regenerate_pin()
         self.waiting_page.update_connection_info(self.server.local_ip, HTTP_PORT, new_pin, animate=True)
+
+    @Slot()
+    def _on_open_host_room(self) -> None:
+        self.chat_page.update_header(self.server.pc_name, self.server._participants_snapshot(), connected=False)
+        self._switch_page(self.chat_page)
+
+    @Slot(str, int, str, str)
+    def _on_join_nearby(self, ip: str, port: int, pin: str, device_name: str) -> None:
+        self.server.connect_to_nearby_device(ip=ip, port=port, pin=pin, device_name=device_name)
+
+    @Slot(str)
+    def _on_join_by_pin(self, pin: str) -> None:
+        self.server.connect_by_pin(pin)
 
     @Slot()
     def _on_disconnect(self) -> None:
@@ -1808,23 +2448,38 @@ class MainWindow(QMainWindow):
             self.waiting_page.status_label.setText(str(data))
             return
 
+        if event_type == "nearby_devices_updated" and isinstance(data, list):
+            self.waiting_page.nearby_panel.set_devices(data)
+            return
+
+        if event_type == "client_connect_error":
+            self.waiting_page.show_connect_error(str(data))
+            return
+
         if event_type == "connection_changed" and isinstance(data, dict):
             if data.get("connected"):
+                self.waiting_page.clear_connect_status()
                 self.chat_page.update_header(
                     data.get("device_name", "Главный телефон"),
                     data.get("participants", []),
+                    connected=True,
                 )
                 self._switch_page(self.chat_page)
             else:
-                self.waiting_page.status_label.setText("Ожидание подключения главного телефона по Wi-Fi...")
-                self.waiting_page.update_connection_info(self.server.local_ip, HTTP_PORT, self.server.pin, animate=False)
-                self._switch_page(self.waiting_page, on_switched=self.chat_page.clear_chat)
+                # Never kick user out of open chat room on peer disconnect; only update status
+                if self._target_page is self.chat_page or self.stack.currentWidget() is self.chat_page:
+                    self.chat_page.update_header(
+                        "WendyDrop",
+                        data.get("participants", []),
+                        connected=False,
+                    )
             return
 
         if event_type == "participants_updated" and isinstance(data, dict):
             self.chat_page.update_header(
                 data.get("device_name", "Главный телефон"),
                 data.get("participants", []),
+                connected=True,
             )
             return
 

@@ -2,6 +2,7 @@ package com.example.network
 
 import android.content.Context
 import android.net.Uri
+import com.example.model.NearbyDevice
 import com.example.model.PcDiscoveryTarget
 import com.example.util.FileStorageHelper
 import com.example.util.NetworkUtils
@@ -118,12 +119,32 @@ class FileStreamingClient(
         targetPin: String,
         udpPort: Int = UDP_DISCOVERY_PORT,
         timeoutMillis: Long = 3500L
-    ): PcDiscoveryTarget? = withContext(Dispatchers.IO) {
+    ): PcDiscoveryTarget? {
+        val device = discoverNearbyDeviceByPin(
+            targetPin = targetPin,
+            onlyWindows = true,
+            udpPort = udpPort,
+            timeoutMillis = timeoutMillis
+        ) ?: return null
+        return PcDiscoveryTarget(
+            ip = device.ip,
+            port = device.port,
+            pin = device.pin,
+            name = device.deviceName
+        )
+    }
+
+    suspend fun discoverNearbyDeviceByPin(
+        targetPin: String,
+        onlyWindows: Boolean = false,
+        udpPort: Int = UDP_DISCOVERY_PORT,
+        timeoutMillis: Long = 1800L
+    ): NearbyDevice? = withContext(Dispatchers.IO) {
         var socket: DatagramSocket? = null
         try {
             socket = DatagramSocket().apply {
                 broadcast = true
-                soTimeout = 550
+                soTimeout = 450
             }
 
             val probeBytes = DISCOVER_PAYLOAD.toByteArray(Charsets.UTF_8)
@@ -142,7 +163,7 @@ class FileStreamingClient(
                         } catch (_: Exception) {
                         }
                     }
-                    nextProbeAt = now + 1100L
+                    nextProbeAt = now + 900L
                 }
 
                 try {
@@ -154,12 +175,12 @@ class FileStreamingClient(
                         responsePacket.length,
                         Charsets.UTF_8
                     ).trim()
-                    val parsed = parsePcDiscoveryJson(
+                    val device = parseNearbyDeviceJson(
                         jsonText = payloadText,
                         fallbackIp = responsePacket.address?.hostAddress
                     )
-                    if (parsed != null && parsed.pin == targetPin) {
-                        return@withContext parsed
+                    if (device != null && device.pin == targetPin && (!onlyWindows || device.deviceType == "windows")) {
+                        return@withContext device
                     }
                 } catch (_: SocketTimeoutException) {
                     // Continue listening until deadline
@@ -177,18 +198,46 @@ class FileStreamingClient(
     }
 
     private fun parsePcDiscoveryJson(jsonText: String, fallbackIp: String?): PcDiscoveryTarget? {
+        val device = parseNearbyDeviceJson(jsonText, fallbackIp) ?: return null
+        if (device.deviceType != "windows") return null
+        return PcDiscoveryTarget(
+            ip = device.ip,
+            port = device.port,
+            pin = device.pin,
+            name = device.deviceName
+        )
+    }
+
+    fun parseNearbyDeviceJson(jsonText: String, fallbackIp: String?): NearbyDevice? {
         return try {
             val obj = JSONObject(jsonText)
             if (!obj.optString("app").equals("WendyDrop", ignoreCase = true)) return null
-            if (!obj.optString("role").equals("pc_client", ignoreCase = true)) return null
+            val role = obj.optString("role").trim().lowercase()
+            val rawType = obj.optString("deviceType").trim().lowercase()
+            val deviceType = when {
+                rawType == "android" || rawType == "windows" -> rawType
+                role == "pc_client" -> "windows"
+                else -> "android"
+            }
             val pin = obj.optString("pin").trim()
             if (pin.length != 5 || !pin.all { it.isDigit() }) return null
             val rawIp = obj.optString("ip").trim().ifBlank { fallbackIp.orEmpty() }
             if (!NetworkUtils.isValidLanIpv4(rawIp)) return null
-            val port = obj.optInt("port", DEFAULT_PC_PORT)
+            val defaultPort = if (deviceType == "windows") DEFAULT_PC_PORT else 8080
+            val port = obj.optInt("port", defaultPort)
             if (port !in 1..65535) return null
-            val name = obj.optString("name", "Windows PC").ifBlank { "Windows PC" }
-            PcDiscoveryTarget(ip = rawIp, port = port, pin = pin, name = name)
+            val fallbackName = if (deviceType == "windows") "Windows PC" else "Android"
+            val name = obj.optString("deviceName").trim()
+                .ifBlank { obj.optString("name").trim() }
+                .ifBlank { fallbackName }
+            NearbyDevice(
+                ip = rawIp,
+                port = port,
+                pin = pin,
+                deviceName = name,
+                deviceType = deviceType,
+                lastSeenMs = System.currentTimeMillis()
+            )
         } catch (_: Exception) {
             null
         }

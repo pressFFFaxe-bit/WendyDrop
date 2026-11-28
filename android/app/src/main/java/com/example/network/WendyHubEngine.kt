@@ -7,11 +7,21 @@ import com.example.data.ChatRepository
 import com.example.model.ChatMessage
 import com.example.model.ConnectedPcInfo
 import com.example.model.HubTarget
+import com.example.model.NearbyDevice
 import com.example.model.PcDiscoveryTarget
 import com.example.model.RoomMode
 import com.example.model.TransferStatus
 import com.example.util.FileStorageHelper
 import com.example.util.NetworkUtils
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -41,6 +51,7 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import io.ktor.websocket.send
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
@@ -97,17 +108,23 @@ class WendyHubEngine(
     private val _connectedHubLabel = MutableStateFlow<String?>(null)
     val connectedHubLabel: StateFlow<String?> = _connectedHubLabel.asStateFlow()
 
+    private val _nearbyDevices = MutableStateFlow<List<NearbyDevice>>(emptyList())
+    val nearbyDevices: StateFlow<List<NearbyDevice>> = _nearbyDevices.asStateFlow()
+
+    private val nearbyDevicesMap = ConcurrentHashMap<String, NearbyDevice>()
+    private var udpDiscoveryJob: Job? = null
+    private var activeHubPin: String = "00000"
+    private val fileSendMutex = Mutex()
+
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val events: SharedFlow<String> = _events.asSharedFlow()
 
     val localDeviceName: String
-        get() {
-            val model = Build.MODEL?.trim().orEmpty()
-            return if (model.isNotBlank()) model else "Android"
-        }
+        get() = NetworkUtils.getFriendlyDeviceName(appContext)
 
     init {
         restoreServedFilesFromHistory()
+        startUdpDiscoveryLoop()
     }
 
     fun refreshLocalIp(): String? {
@@ -116,7 +133,8 @@ class WendyHubEngine(
         return ip
     }
 
-    fun startHubServer() {
+    fun startHubServer(sessionPin: String = activeHubPin) {
+        activeHubPin = sessionPin
         if (_roomMode.value == RoomMode.Hub && ktorServer != null) {
             refreshLocalIp()
             return
@@ -345,6 +363,18 @@ class WendyHubEngine(
         }
     }
 
+    suspend fun findNearbyDeviceByPin(pin: String): NearbyDevice? {
+        val cleanPin = pin.filter { it.isDigit() }.take(5)
+        if (cleanPin.length != 5) return null
+        pruneExpiredNearbyDevices(System.currentTimeMillis())
+        nearbyDevicesMap.values.firstOrNull { it.pin == cleanPin }?.let { return it }
+        return streamingClient.discoverNearbyDeviceByPin(
+            targetPin = cleanPin,
+            onlyWindows = false,
+            timeoutMillis = 1200L
+        )
+    }
+
     fun connectPcByPin(pin: String) {
         val cleanPin = pin.filter { it.isDigit() }.take(5)
         if (cleanPin.length != 5) {
@@ -376,7 +406,12 @@ class WendyHubEngine(
         val key = "${target.ip}:${target.port}"
         connectedPcSockets[key]?.webSocket?.close(1000, "Reconnect")
 
-        val wsUrl = "ws://${target.ip}:${target.port}/ws?pin=${target.pin}"
+        val encodedName = try {
+            URLEncoder.encode(localDeviceName, "UTF-8")
+        } catch (_: Exception) {
+            "Android"
+        }
+        val wsUrl = "ws://${target.ip}:${target.port}/ws?pin=${target.pin}&name=$encodedName"
         val request = Request.Builder().url(wsUrl).build()
         emitEvent("Подключение к ПК ${target.ip}…")
 
@@ -425,7 +460,7 @@ class WendyHubEngine(
         })
     }
 
-    fun connectAsClientToHub(target: HubTarget) {
+    fun connectAsClientToHub(target: HubTarget, pin: String? = null) {
         if (!NetworkUtils.isValidLanIpv4(target.ip)) {
             emitEvent("Введите корректный IPv4-адрес главного телефона")
             return
@@ -434,7 +469,13 @@ class WendyHubEngine(
         activeHubTarget = target
         _isConnectingClient.value = true
 
-        val wsUrl = "ws://${target.ip}:${target.port}/ws"
+        val encodedName = try {
+            URLEncoder.encode(localDeviceName, "UTF-8")
+        } catch (_: Exception) {
+            "Android"
+        }
+        val pinParam = if (!pin.isNullOrBlank()) "&pin=$pin" else ""
+        val wsUrl = "ws://${target.ip}:${target.port}/ws?name=$encodedName$pinParam"
         val request = Request.Builder().url(wsUrl).build()
 
         clientModeWebSocket = streamingClient.okHttpClient.newWebSocket(request, object : WebSocketListener() {
@@ -457,9 +498,9 @@ class WendyHubEngine(
                 _isConnectingClient.value = false
                 clientModeWebSocket = null
                 if (wasConnected) {
-                    _roomMode.value = RoomMode.Home
-                    _connectedHubLabel.value = null
-                    emitEvent("Отключено от главного телефона")
+                    // Stay inside the open chat room; do not kick user back to Home
+                    _onlineCount.value = 1
+                    emitEvent("Соединение с комнатой потеряно")
                 } else {
                     emitEvent("Не удалось подключиться к ${target.ip}:${target.port}")
                 }
@@ -469,9 +510,9 @@ class WendyHubEngine(
                 _isConnectingClient.value = false
                 clientModeWebSocket = null
                 if (_roomMode.value == RoomMode.Client) {
-                    _roomMode.value = RoomMode.Home
-                    _connectedHubLabel.value = null
-                    emitEvent("Комната закрыта главным телефоном")
+                    // Keep user in the room with messages preserved
+                    _onlineCount.value = 1
+                    emitEvent("Собеседник вышел из комнаты")
                 }
             }
         })
@@ -518,94 +559,107 @@ class WendyHubEngine(
         }
     }
 
-    fun sendFile(uri: Uri) {
+    fun sendFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         scope.launch {
-            val info = FileStorageHelper.getFileInfo(appContext, uri)
-            val messageId = UUID.randomUUID().toString()
-            val isImage = FileStorageHelper.isImageFile(info.fileName, info.mimeType)
-
-            val outgoingMessage = ChatMessage(
-                id = messageId,
-                sender = localDeviceName,
-                type = ChatMessage.TYPE_FILE,
-                filename = info.fileName,
-                fileSize = info.fileSizeBytes,
-                localUri = uri.toString(),
-                timestamp = System.currentTimeMillis(),
-                isMine = true,
-                mimeType = info.mimeType,
-                bytesTransferred = 0L,
-                status = TransferStatus.InProgress,
-                isImage = isImage
-            )
-            chatRepository.addOrUpdateMessage(outgoingMessage)
-
-            when (_roomMode.value) {
-                RoomMode.Hub -> {
-                    servedFilesByName[info.fileName] = uri
-                    val wireJson = chatRepository.messageToWireJson(outgoingMessage).toString()
-                    broadcastToHubPhoneClients(wireJson)
-
-                    val pcs = connectedPcSockets.values.toList()
-                    if (pcs.isEmpty()) {
-                        chatRepository.markTransferCompleted(messageId, uri.toString(), info.fileSizeBytes)
-                    } else {
-                        var allSucceeded = true
-                        for (pc in pcs) {
-                            val pcBaseUrl = "http://${pc.info.ip}:${pc.info.port}"
-                            val ok = streamingClient.uploadFileStream(
-                                baseUrl = pcBaseUrl,
-                                uri = uri,
-                                fileName = info.fileName,
-                                fileSize = info.fileSizeBytes,
-                                mimeType = info.mimeType,
-                                sender = localDeviceName,
-                                messageId = messageId,
-                                onProgress = { bytes ->
-                                    chatRepository.updateTransferProgress(messageId, bytes, info.fileSizeBytes)
-                                }
-                            )
-                            if (!ok) {
-                                allSucceeded = false
-                                emitEvent("Не удалось отправить файл на ${pc.info.name}")
-                            }
-                        }
-                        if (allSucceeded) {
-                            chatRepository.markTransferCompleted(messageId, uri.toString(), info.fileSizeBytes)
-                        } else {
-                            chatRepository.markTransferFailed(messageId)
-                        }
-                    }
+            fileSendMutex.withLock {
+                for (uri in uris) {
+                    sendSingleFileSuspend(uri)
                 }
-                RoomMode.Client -> {
-                    val hub = activeHubTarget
-                    if (hub == null) {
-                        chatRepository.markTransferFailed(messageId)
-                        emitEvent("Нет соединения с главным телефоном")
-                        return@launch
-                    }
-                    val hubBaseUrl = "http://${hub.ip}:${hub.port}"
-                    val ok = streamingClient.uploadFileStream(
-                        baseUrl = hubBaseUrl,
-                        uri = uri,
-                        fileName = info.fileName,
-                        fileSize = info.fileSizeBytes,
-                        mimeType = info.mimeType,
-                        sender = localDeviceName,
-                        messageId = messageId,
-                        onProgress = { bytes ->
-                            chatRepository.updateTransferProgress(messageId, bytes, info.fileSizeBytes)
-                        }
-                    )
-                    if (ok) {
-                        chatRepository.markTransferCompleted(messageId, uri.toString(), info.fileSizeBytes)
-                    } else {
-                        chatRepository.markTransferFailed(messageId)
-                        emitEvent("Ошибка отправки файла ${info.fileName}")
-                    }
-                }
-                RoomMode.Home -> Unit
             }
+        }
+    }
+
+    fun sendFile(uri: Uri) {
+        sendFiles(listOf(uri))
+    }
+
+    private suspend fun sendSingleFileSuspend(uri: Uri) {
+        val info = FileStorageHelper.getFileInfo(appContext, uri)
+        val messageId = UUID.randomUUID().toString()
+        val isImage = FileStorageHelper.isImageFile(info.fileName, info.mimeType)
+
+        val outgoingMessage = ChatMessage(
+            id = messageId,
+            sender = localDeviceName,
+            type = ChatMessage.TYPE_FILE,
+            filename = info.fileName,
+            fileSize = info.fileSizeBytes,
+            localUri = uri.toString(),
+            timestamp = System.currentTimeMillis(),
+            isMine = true,
+            mimeType = info.mimeType,
+            bytesTransferred = 0L,
+            status = TransferStatus.InProgress,
+            isImage = isImage
+        )
+        chatRepository.addOrUpdateMessage(outgoingMessage)
+
+        when (_roomMode.value) {
+            RoomMode.Hub -> {
+                servedFilesByName[info.fileName] = uri
+                val wireJson = chatRepository.messageToWireJson(outgoingMessage).toString()
+                broadcastToHubPhoneClients(wireJson)
+
+                val pcs = connectedPcSockets.values.toList()
+                if (pcs.isEmpty()) {
+                    chatRepository.markTransferCompleted(messageId, uri.toString(), info.fileSizeBytes)
+                } else {
+                    var allSucceeded = true
+                    for (pc in pcs) {
+                        val pcBaseUrl = "http://${pc.info.ip}:${pc.info.port}"
+                        val ok = streamingClient.uploadFileStream(
+                            baseUrl = pcBaseUrl,
+                            uri = uri,
+                            fileName = info.fileName,
+                            fileSize = info.fileSizeBytes,
+                            mimeType = info.mimeType,
+                            sender = localDeviceName,
+                            messageId = messageId,
+                            onProgress = { bytes ->
+                                chatRepository.updateTransferProgress(messageId, bytes, info.fileSizeBytes)
+                            }
+                        )
+                        if (!ok) {
+                            allSucceeded = false
+                            emitEvent("Не удалось отправить файл на ${pc.info.name}")
+                        }
+                    }
+                    if (allSucceeded) {
+                        chatRepository.markTransferCompleted(messageId, uri.toString(), info.fileSizeBytes)
+                    } else {
+                        chatRepository.markTransferFailed(messageId)
+                    }
+                }
+            }
+            RoomMode.Client -> {
+                val hub = activeHubTarget
+                if (hub == null) {
+                    chatRepository.markTransferFailed(messageId)
+                    emitEvent("Нет соединения с главным телефоном")
+                    return
+                }
+                val hubBaseUrl = "http://${hub.ip}:${hub.port}"
+                val ok = streamingClient.uploadFileStream(
+                    baseUrl = hubBaseUrl,
+                    uri = uri,
+                    fileName = info.fileName,
+                    fileSize = info.fileSizeBytes,
+                    mimeType = info.mimeType,
+                    sender = localDeviceName,
+                    messageId = messageId,
+                    onProgress = { bytes ->
+                        chatRepository.updateTransferProgress(messageId, bytes, info.fileSizeBytes)
+                    }
+                )
+                if (ok) {
+                    chatRepository.markTransferCompleted(messageId, uri.toString(), info.fileSizeBytes)
+                } else {
+                    chatRepository.markTransferFailed(messageId)
+                    emitEvent("Ошибка отправки файла ${info.fileName}")
+                }
+            }
+            RoomMode.Home -> Unit
         }
     }
 
@@ -617,8 +671,129 @@ class WendyHubEngine(
     }
 
     fun release() {
+        udpDiscoveryJob?.cancel()
         stopAllConnections()
         scope.cancel()
+    }
+
+    private fun startUdpDiscoveryLoop() {
+        udpDiscoveryJob?.cancel()
+        udpDiscoveryJob = scope.launch {
+            var socket: DatagramSocket? = null
+            try {
+                socket = try {
+                    DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        bind(InetSocketAddress(FileStreamingClient.UDP_DISCOVERY_PORT))
+                        soTimeout = 450
+                    }
+                } catch (_: Exception) {
+                    DatagramSocket().apply {
+                        broadcast = true
+                        soTimeout = 450
+                    }
+                }
+
+                val recvBuf = ByteArray(4096)
+                var nextTickAt = 0L
+
+                while (isActive) {
+                    val now = System.currentTimeMillis()
+                    if (now >= nextTickAt) {
+                        nextTickAt = now + 1000L
+                        val mode = _roomMode.value
+                        val targets = NetworkUtils.getBroadcastAddresses()
+                        if (mode == RoomMode.Hub) {
+                            val beacon = buildHubBeaconJson()
+                            if (beacon != null) {
+                                val bytes = beacon.toByteArray(Charsets.UTF_8)
+                                for (addr in targets) {
+                                    try {
+                                        socket.send(DatagramPacket(bytes, bytes.size, addr, FileStreamingClient.UDP_DISCOVERY_PORT))
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        } else if (mode == RoomMode.Home) {
+                            val probe = FileStreamingClient.DISCOVER_PAYLOAD.toByteArray(Charsets.UTF_8)
+                            for (addr in targets) {
+                                try {
+                                    socket.send(DatagramPacket(probe, probe.size, addr, FileStreamingClient.UDP_DISCOVERY_PORT))
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                        pruneExpiredNearbyDevices(now)
+                    }
+
+                    try {
+                        val packet = DatagramPacket(recvBuf, recvBuf.size)
+                        socket.receive(packet)
+                        val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
+                        if (text.contains(FileStreamingClient.DISCOVER_PAYLOAD, ignoreCase = true)) {
+                            if (_roomMode.value == RoomMode.Hub) {
+                                val beacon = buildHubBeaconJson()
+                                val addr = packet.address
+                                if (beacon != null && addr != null) {
+                                    val bytes = beacon.toByteArray(Charsets.UTF_8)
+                                    try {
+                                        socket.send(DatagramPacket(bytes, bytes.size, addr, packet.port))
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        } else if (text.startsWith("{")) {
+                            val device = streamingClient.parseNearbyDeviceJson(text, packet.address?.hostAddress)
+                            val myIp = _localHubIp.value
+                            if (device != null && device.ip != myIp) {
+                                nearbyDevicesMap[device.ip] = device
+                                publishNearbyDevices()
+                            }
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun buildHubBeaconJson(): String? {
+        val ip = _localHubIp.value ?: NetworkUtils.getLocalWifiOrHotspotIp()?.also { _localHubIp.value = it }
+            ?: return null
+        return JSONObject().apply {
+            put("app", "WendyDrop")
+            put("deviceName", localDeviceName)
+            put("deviceType", "android")
+            put("ip", ip)
+            put("port", HUB_PORT)
+            put("pin", activeHubPin)
+        }.toString()
+    }
+
+    private fun pruneExpiredNearbyDevices(nowMs: Long) {
+        var removed = false
+        val iter = nearbyDevicesMap.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (nowMs - entry.value.lastSeenMs > 6_000L) {
+                iter.remove()
+                removed = true
+            }
+        }
+        if (removed) {
+            publishNearbyDevices()
+        }
+    }
+
+    private fun publishNearbyDevices() {
+        _nearbyDevices.value = nearbyDevicesMap.values.sortedBy { it.deviceName.lowercase() }
     }
 
     private fun stopAllConnections() {

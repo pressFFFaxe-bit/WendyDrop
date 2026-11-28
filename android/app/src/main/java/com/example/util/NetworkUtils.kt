@@ -1,5 +1,8 @@
 package com.example.util
 
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import com.example.model.HubTarget
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -7,6 +10,21 @@ import java.net.NetworkInterface
 import java.util.Locale
 
 object NetworkUtils {
+
+    fun getFriendlyDeviceName(context: Context): String {
+        val globalName = runCatching {
+            Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+        }.getOrNull()?.trim()
+        if (!globalName.isNullOrEmpty()) return globalName
+
+        val btName = runCatching {
+            Settings.Secure.getString(context.contentResolver, "bluetooth_name")
+        }.getOrNull()?.trim()
+        if (!btName.isNullOrEmpty()) return btName
+
+        val model = Build.MODEL?.trim().orEmpty()
+        return if (model.isNotEmpty()) model else "Android"
+    }
 
     private val EXCLUDED_PREFIXES = listOf(
         "lo", "tun", "tap", "ppp", "vpn", "rmnet", "ccmni", "pdp", "dummy", "ipsec", "wg"

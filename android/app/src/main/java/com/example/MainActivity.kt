@@ -1,7 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -10,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -30,8 +34,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.QrScanMode
 import com.example.model.RoomMode
 import com.example.ui.components.ConnectDeviceSheet
@@ -49,15 +53,72 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+
+    private val viewModel: WendyDropViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
+        handleIncomingShareIntent(intent)
         setContent {
             WendyDropTheme {
-                WendyDropApp()
+                WendyDropApp(viewModel = viewModel)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(incoming: Intent?) {
+        if (incoming == null) return
+        val action = incoming.action ?: return
+        val uris = mutableListOf<Uri>()
+
+        when (action) {
+            Intent.ACTION_SEND -> {
+                val single = IntentCompat.getParcelableExtra(incoming, Intent.EXTRA_STREAM, Uri::class.java)
+                if (single != null) {
+                    uris.add(single)
+                } else {
+                    val clip = incoming.clipData
+                    if (clip != null) {
+                        for (i in 0 until clip.itemCount) {
+                            clip.getItemAt(i).uri?.let { uris.add(it) }
+                        }
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = IntentCompat.getParcelableArrayListExtra(incoming, Intent.EXTRA_STREAM, Uri::class.java)
+                if (!list.isNullOrEmpty()) {
+                    uris.addAll(list)
+                } else {
+                    val clip = incoming.clipData
+                    if (clip != null) {
+                        for (i in 0 until clip.itemCount) {
+                            clip.getItemAt(i).uri?.let { uris.add(it) }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (uris.isNotEmpty()) {
+            incoming.action = null
+            viewModel.enqueueSharedFiles(uris)
+            if (viewModel.uiState.value.roomMode == RoomMode.Home) {
+                Toast.makeText(
+                    applicationContext,
+                    "Файлы в очереди (${uris.size}): войдите или создайте сессию для отправки",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -65,7 +126,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun WendyDropApp(
-    viewModel: WendyDropViewModel = viewModel()
+    viewModel: WendyDropViewModel
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -124,12 +185,32 @@ fun WendyDropApp(
         }
     }
 
-    val openDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.sendFile(uri)
+    val multiFilePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val data = result.data ?: return@rememberLauncherForActivityResult
+        val collected = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { collected.add(it) }
+            }
+        } else {
+            data.data?.let { collected.add(it) }
         }
+        if (collected.isNotEmpty()) {
+            viewModel.sendFiles(collected)
+        }
+    }
+
+    fun launchMultiFilePicker() {
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "*/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        multiFilePickerLauncher.launch(Intent.createChooser(intent, "Выберите файловый менеджер"))
     }
 
     fun requestCameraAndScan(mode: QrScanMode) {
@@ -172,7 +253,7 @@ fun WendyDropApp(
                             viewModel.openConnectDeviceSheet(WendyDropViewModel.TAB_CONNECT_PC)
                         },
                         onSendText = viewModel::sendTextMessage,
-                        onAttachFileClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
+                        onAttachFileClick = { launchMultiFilePicker() },
                         onOpenFile = { uriString, fileName, mimeType ->
                             FileActionsHelper.openOrInstallFile(context, uriString, fileName, mimeType)
                         },
@@ -194,10 +275,19 @@ fun WendyDropApp(
                     HomeScreen(
                         uiState = uiState,
                         onOpenCustomization = { isCustomizationVisible = true },
+                        onConnectToPeer = { device ->
+                            viewModel.connectToPeer(
+                                ip = device.ip,
+                                port = device.port,
+                                pin = device.pin,
+                                deviceName = device.deviceName,
+                                deviceType = device.deviceType
+                            )
+                        },
                         onRegenerateSessionPin = viewModel::regenerateSessionPin,
                         onOpenHubRoom = viewModel::openHubRoom,
-                        onManualHubIpChange = viewModel::onManualHubIpChange,
-                        onConnectManualIp = viewModel::connectToManualHubIp,
+                        onJoinPinChange = viewModel::onJoinPinChange,
+                        onConnectByPin = viewModel::connectByRoomPin,
                         onScanHubQrClick = { requestCameraAndScan(QrScanMode.Hub) },
                         onCancelConnecting = viewModel::cancelClientConnecting
                     )

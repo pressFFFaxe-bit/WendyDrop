@@ -63,3 +63,15 @@ data class ConnectedPcInfo(
     val ip: String,
     val port: Int
 )
+
+data class NearbyDevice(
+    val ip: String,
+    val port: Int,
+    val pin: String,
+    val deviceName: String,
+    val deviceType: String, // "android" | "windows"
+    val lastSeenMs: Long = System.currentTimeMillis()
+) {
+    val maskedPin: String
+        get() = if (pin.length >= 2) "***${pin.takeLast(2)}" else "*****"
+}

@@ -541,7 +541,11 @@ private fun ChatTopBar(
                                     .background(textColor)
                             )
                             Text(
-                                text = stringResource(R.string.chat_online_count, onlineCount),
+                                text = if (onlineCount <= 1) {
+                                    "Онлайн: 1 • Ожидание подключения"
+                                } else {
+                                    stringResource(R.string.chat_online_count, onlineCount)
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = textColor,
                                 modifier = Modifier.testTag("chat_online_counter")

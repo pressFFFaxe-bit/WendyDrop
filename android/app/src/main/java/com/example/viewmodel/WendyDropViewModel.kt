@@ -8,6 +8,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ChatRepository
 import com.example.model.ChatMessage
 import com.example.model.ConnectedPcInfo
+import com.example.model.HubTarget
+import com.example.model.NearbyDevice
+import com.example.model.PcDiscoveryTarget
 import com.example.model.QrScanMode
 import com.example.model.RoomMode
 import com.example.network.WendyHubEngine
@@ -31,14 +34,18 @@ data class WendyDropUiState(
     val onlineCount: Int = 1,
     val connectedPcs: List<ConnectedPcInfo> = emptyList(),
     val connectedHubLabel: String? = null,
+    val nearbyDevices: List<NearbyDevice> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
     val manualHubIpInput: String = "",
+    val joinPinInput: String = "",
+    val joinError: String? = null,
     val pcPinInput: String = "",
     val isConnectingClient: Boolean = false,
     val isSearchingPc: Boolean = false,
     val activeQrScanMode: QrScanMode? = null,
     val isConnectSheetVisible: Boolean = false,
-    val connectSheetTabIndex: Int = 0
+    val connectSheetTabIndex: Int = 0,
+    val pendingSharedCount: Int = 0
 )
 
 class WendyDropViewModel(application: Application) : AndroidViewModel(application) {
@@ -52,10 +59,13 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
     private val _sessionPin = MutableStateFlow(generateRandomPin())
     private val _hubQrBitmap = MutableStateFlow<Bitmap?>(null)
     private val _manualHubIpInput = MutableStateFlow("")
+    private val _joinPinInput = MutableStateFlow("")
+    private val _joinError = MutableStateFlow<String?>(null)
     private val _pcPinInput = MutableStateFlow("")
     private val _activeQrScanMode = MutableStateFlow<QrScanMode?>(null)
     private val _isConnectSheetVisible = MutableStateFlow(false)
     private val _connectSheetTabIndex = MutableStateFlow(0)
+    private val _pendingSharedFiles = MutableStateFlow<List<Uri>>(emptyList())
 
     private val engineFlow = combine(
         hubEngine.roomMode,
@@ -64,7 +74,8 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
         hubEngine.connectedPcs,
         hubEngine.connectedHubLabel,
         hubEngine.isConnectingClient,
-        hubEngine.isSearchingPc
+        hubEngine.isSearchingPc,
+        hubEngine.nearbyDevices
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         EngineSnapshot(
@@ -74,27 +85,42 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
             connectedPcs = values[3] as List<ConnectedPcInfo>,
             connectedHubLabel = values[4] as String?,
             isConnectingClient = values[5] as Boolean,
-            isSearchingPc = values[6] as Boolean
+            isSearchingPc = values[6] as Boolean,
+            nearbyDevices = values[7] as List<NearbyDevice>
+        )
+    }
+
+    private val joinControlsFlow = combine(
+        _manualHubIpInput,
+        _joinPinInput,
+        _joinError,
+        _pendingSharedFiles
+    ) { ip, joinPin, joinErr, pending ->
+        JoinControlsSnapshot(
+            manualHubIpInput = ip,
+            joinPinInput = joinPin,
+            joinError = joinErr,
+            pendingSharedCount = pending.size
         )
     }
 
     private val uiControlsFlow = combine(
         _sessionPin,
         _hubQrBitmap,
-        _manualHubIpInput,
         _pcPinInput,
         _activeQrScanMode,
         _isConnectSheetVisible,
-        _connectSheetTabIndex
+        _connectSheetTabIndex,
+        joinControlsFlow
     ) { values ->
         UiControlsSnapshot(
             sessionPin = values[0] as String,
             hubQrBitmap = values[1] as Bitmap?,
-            manualHubIpInput = values[2] as String,
-            pcPinInput = values[3] as String,
-            activeQrScanMode = values[4] as QrScanMode?,
-            isConnectSheetVisible = values[5] as Boolean,
-            connectSheetTabIndex = values[6] as Int
+            pcPinInput = values[2] as String,
+            activeQrScanMode = values[3] as QrScanMode?,
+            isConnectSheetVisible = values[4] as Boolean,
+            connectSheetTabIndex = values[5] as Int,
+            join = values[6] as JoinControlsSnapshot
         )
     }
 
@@ -111,14 +137,18 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
             onlineCount = engine.onlineCount,
             connectedPcs = engine.connectedPcs,
             connectedHubLabel = engine.connectedHubLabel,
+            nearbyDevices = engine.nearbyDevices,
             messages = messages,
-            manualHubIpInput = controls.manualHubIpInput,
+            manualHubIpInput = controls.join.manualHubIpInput,
+            joinPinInput = controls.join.joinPinInput,
+            joinError = controls.join.joinError,
             pcPinInput = controls.pcPinInput,
             isConnectingClient = engine.isConnectingClient,
             isSearchingPc = engine.isSearchingPc,
             activeQrScanMode = controls.activeQrScanMode,
             isConnectSheetVisible = controls.isConnectSheetVisible,
-            connectSheetTabIndex = controls.connectSheetTabIndex
+            connectSheetTabIndex = controls.connectSheetTabIndex,
+            pendingSharedCount = controls.join.pendingSharedCount
         )
     }.stateIn(
         scope = viewModelScope,
@@ -132,6 +162,17 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         regenerateHubQr(hubEngine.localHubIp.value)
+        viewModelScope.launch {
+            hubEngine.roomMode.collect { mode ->
+                if (mode != RoomMode.Home) {
+                    val queued = _pendingSharedFiles.value
+                    if (queued.isNotEmpty()) {
+                        _pendingSharedFiles.value = emptyList()
+                        hubEngine.sendFiles(queued)
+                    }
+                }
+            }
+        }
     }
 
     fun setLobbyBgImage(uri: Uri) = themePreferences.setLobbyBgImageFromUri(uri)
@@ -156,10 +197,9 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openHubRoom() {
-        hubEngine.startHubServer()
+        hubEngine.startHubServer(_sessionPin.value)
         val ip = hubEngine.refreshLocalIp()
         regenerateHubQr(ip)
-        // Enter the chat room directly without auto-popping the bottom sheet
         _isConnectSheetVisible.value = false
     }
 
@@ -168,13 +208,57 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
         regenerateHubQr(ip)
     }
 
-    fun onManualHubIpChange(value: String) {
-        _manualHubIpInput.value = value.take(24)
+    fun connectToPeer(
+        ip: String,
+        port: Int,
+        pin: String,
+        deviceName: String = "Устройство",
+        deviceType: String = "android"
+    ) {
+        _manualHubIpInput.value = ip
+        _joinError.value = null
+        val isPc = deviceType.equals("windows", ignoreCase = true) || port == 8765
+        if (isPc) {
+            hubEngine.startHubServer(_sessionPin.value)
+            hubEngine.connectToPc(
+                PcDiscoveryTarget(
+                    ip = ip,
+                    port = port,
+                    pin = pin,
+                    name = deviceName
+                )
+            )
+        } else {
+            hubEngine.connectAsClientToHub(HubTarget(ip = ip, port = port), pin = pin)
+        }
     }
 
-    fun connectToManualHubIp() {
-        val target = NetworkUtils.parseManualHubAddress(_manualHubIpInput.value) ?: return
-        hubEngine.connectAsClientToHub(target)
+    fun onJoinPinChange(value: String) {
+        _joinPinInput.value = value.filter { it.isDigit() }.take(5)
+        _joinError.value = null
+    }
+
+    fun connectByRoomPin() {
+        val cleanPin = _joinPinInput.value.filter { it.isDigit() }.take(5)
+        if (cleanPin.length != 5) {
+            _joinError.value = "Введите 5-значный PIN-код"
+            return
+        }
+        _joinError.value = null
+        viewModelScope.launch {
+            val found = hubEngine.findNearbyDeviceByPin(cleanPin)
+            if (found != null) {
+                connectToPeer(
+                    ip = found.ip,
+                    port = found.port,
+                    pin = found.pin,
+                    deviceName = found.deviceName,
+                    deviceType = found.deviceType
+                )
+            } else {
+                _joinError.value = "Комната с таким PIN не найдена в Wi-Fi"
+            }
+        }
     }
 
     fun cancelClientConnecting() {
@@ -225,6 +309,7 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
             QrScanMode.Hub -> {
                 val hubTarget = QrCodeUtils.parseHubQr(rawValue)
                 if (hubTarget != null) {
+                    _joinError.value = null
                     _manualHubIpInput.value = "${hubTarget.ip}:${hubTarget.port}"
                     hubEngine.connectAsClientToHub(hubTarget)
                 }
@@ -246,6 +331,19 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun sendFile(uri: Uri) {
         hubEngine.sendFile(uri)
+    }
+
+    fun sendFiles(uris: List<Uri>) {
+        hubEngine.sendFiles(uris)
+    }
+
+    fun enqueueSharedFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (hubEngine.roomMode.value != RoomMode.Home) {
+            hubEngine.sendFiles(uris)
+        } else {
+            _pendingSharedFiles.value = _pendingSharedFiles.value + uris
+        }
     }
 
     fun clearHistory() {
@@ -288,17 +386,25 @@ class WendyDropViewModel(application: Application) : AndroidViewModel(applicatio
         val connectedPcs: List<ConnectedPcInfo>,
         val connectedHubLabel: String?,
         val isConnectingClient: Boolean,
-        val isSearchingPc: Boolean
+        val isSearchingPc: Boolean,
+        val nearbyDevices: List<NearbyDevice>
+    )
+
+    private data class JoinControlsSnapshot(
+        val manualHubIpInput: String,
+        val joinPinInput: String,
+        val joinError: String?,
+        val pendingSharedCount: Int
     )
 
     private data class UiControlsSnapshot(
         val sessionPin: String,
         val hubQrBitmap: Bitmap?,
-        val manualHubIpInput: String,
         val pcPinInput: String,
         val activeQrScanMode: QrScanMode?,
         val isConnectSheetVisible: Boolean,
-        val connectSheetTabIndex: Int
+        val connectSheetTabIndex: Int,
+        val join: JoinControlsSnapshot
     )
 
     companion object {

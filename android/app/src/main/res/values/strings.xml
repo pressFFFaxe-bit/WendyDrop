@@ -6,7 +6,9 @@
     <string name="home_open_room_button">Открыть комнату (Главный)</string>
     <string name="home_open_room_desc">Запускает локальный Wi-Fi хаб на этом телефоне, открывает чат с историей и показывает QR-код.</string>
     <string name="home_join_room_title">Подключиться к комнате</string>
-    <string name="home_join_room_desc">Для второго телефона: отсканируйте QR-код главного телефона или введите его локальный IP.</string>
+    <string name="home_join_room_desc">Введите 5-значный PIN-код комнаты (например, 20434) или отсканируйте QR-код.</string>
+    <string name="home_join_pin_label">5-значный PIN комнаты</string>
+    <string name="home_join_pin_placeholder">Введите 5-значный PIN</string>
     <string name="home_join_ip_label">IP главного телефона</string>
     <string name="home_join_ip_placeholder">192.168.43.1</string>
     <string name="home_join_button">Подключиться</string>

@@ -6,6 +6,7 @@ import ctypes.wintypes as wintypes
 import ipaddress
 import json
 import os
+import platform
 import secrets
 import socket
 import threading
@@ -16,12 +17,14 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import quote, unquote
 
+import aiohttp
 from aiohttp import web
 
 
 HTTP_PORT = 8765
 UDP_PORT = 45678
 CHUNK_SIZE = 256 * 1024  # 256 KB streaming chunks
+NEARBY_TTL_SEC = 6.0
 
 VIRTUAL_KEYWORDS = (
     "tun",
@@ -71,7 +74,6 @@ class NetworkInterfaceInfo:
 def _is_blocked_ip(ip_obj: ipaddress.IPv4Address) -> bool:
     if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
         return True
-    # Exclude benchmarking/TUN 198.18.0.0/15, CGNAT/Tailscale 100.64.0.0/10, Radmin 26.0.0.0/8
     if ip_obj in ipaddress.IPv4Network("198.18.0.0/15"):
         return True
     if ip_obj in ipaddress.IPv4Network("100.64.0.0/10"):
@@ -137,7 +139,7 @@ def _query_windows_adapters() -> list[NetworkInterfaceInfo]:
         ("Flags", wintypes.DWORD),
         ("Mtu", wintypes.DWORD),
         ("IfType", wintypes.DWORD),
-        ("OperStatus", ctypes.c_int),
+        ("OperStatus", wintypes.c_int),
     ]
 
     iphlpapi = ctypes.WinDLL("iphlpapi")
@@ -217,13 +219,11 @@ def detect_local_network() -> tuple[str, str]:
             continue
 
         score = 0
-        # Prefer Wi-Fi (71) and Ethernet (6)
         if info.if_type == 71:
             score += 50
         elif info.if_type == 6:
             score += 45
 
-        # Prefer standard RFC1918 LAN ranges
         if ip_obj in ipaddress.IPv4Network("192.168.0.0/16"):
             score += 30
         elif ip_obj in ipaddress.IPv4Network("10.0.0.0/8"):
@@ -238,7 +238,6 @@ def detect_local_network() -> tuple[str, str]:
         best = candidates[0][1]
         return best.ip, best.broadcast
 
-    # Fallback via UDP socket route lookup
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("192.168.0.1", 80))
@@ -256,6 +255,11 @@ def detect_local_network() -> tuple[str, str]:
 def generate_pin() -> str:
     """Generate a random 5-digit PIN code."""
     return str(secrets.randbelow(90000) + 10000)
+
+
+def friendly_pc_name() -> str:
+    name = (platform.node() or socket.gethostname() or "").strip()
+    return name or "Windows PC"
 
 
 def sanitize_filename(name: str) -> str:
@@ -294,6 +298,11 @@ class _UdpDiscoveryProtocol(asyncio.DatagramProtocol):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             except OSError:
                 pass
+            if hasattr(socket, "SIO_UDP_CONNRESET"):
+                try:
+                    sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                except OSError:
+                    pass
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         try:
@@ -301,11 +310,17 @@ class _UdpDiscoveryProtocol(asyncio.DatagramProtocol):
         except Exception:
             return
         if "WENDYDROP_DISCOVER" in text.upper() and self.transport is not None:
+            if addr[1] == UDP_PORT and addr[0] in (self.server.local_ip, "127.0.0.1"):
+                return
             payload = self.server.beacon_bytes()
             try:
                 self.transport.sendto(payload, addr)
             except OSError:
                 pass
+            return
+
+        if text.startswith("{"):
+            self.server.handle_nearby_beacon_json(text, fallback_ip=addr[0])
 
     def error_received(self, exc: Exception) -> None:
         pass
@@ -325,7 +340,7 @@ class WendyDropServer:
 
         self.pin: str = generate_pin()
         self.local_ip, self.broadcast_ip = detect_local_network()
-        self.pc_name = "Windows PC"
+        self.pc_name = friendly_pc_name()
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -340,6 +355,16 @@ class WendyDropServer:
         self._served_lock = threading.Lock()
         self._primary_device_name: str = "Главный телефон"
 
+        # Nearby rooms keyed by IP (auto-pruned after 6 seconds)
+        self._nearby_devices: dict[str, dict[str, Any]] = {}
+        self._nearby_lock = threading.Lock()
+
+        # Optional client-mode WebSocket connection when PC joins an Android Hub
+        self._client_ws: Optional[aiohttp.ClientWebSocketResponse] = None
+        self._client_task: Optional[asyncio.Task[None]] = None
+        self._client_target: Optional[tuple[str, int, str]] = None
+        self._client_online_count: int = 2
+
     def _emit(self, event_type: str, payload: Any = None) -> None:
         try:
             self.on_event(event_type, payload)
@@ -350,10 +375,12 @@ class WendyDropServer:
         return {
             "app": "WendyDrop",
             "role": "pc_client",
+            "deviceName": self.pc_name,
+            "deviceType": "windows",
+            "name": self.pc_name,
             "pin": self.pin,
             "ip": self.local_ip,
             "port": HTTP_PORT,
-            "name": self.pc_name,
         }
 
     def beacon_bytes(self) -> bytes:
@@ -371,6 +398,111 @@ class WendyDropServer:
         self.local_ip, self.broadcast_ip = detect_local_network()
         return self.local_ip, self.broadcast_ip
 
+    def nearby_devices_snapshot(self) -> list[dict[str, Any]]:
+        with self._nearby_lock:
+            items = [
+                {
+                    "ip": d["ip"],
+                    "port": d["port"],
+                    "pin": d["pin"],
+                    "deviceName": d["deviceName"],
+                    "deviceType": d["deviceType"],
+                }
+                for d in self._nearby_devices.values()
+            ]
+        items.sort(key=lambda item: item["deviceName"].lower())
+        return items
+
+    def handle_nearby_beacon_json(self, raw_json: str, fallback_ip: str = "") -> None:
+        try:
+            obj = json.loads(raw_json)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(obj, dict):
+            return
+        if str(obj.get("app", "")).lower() != "wendydrop":
+            return
+
+        ip = str(obj.get("ip") or fallback_ip or "").strip()
+        if not ip or ip == self.local_ip or ip == "127.0.0.1":
+            return
+
+        pin = str(obj.get("pin") or "").strip()
+        if len(pin) != 5 or not pin.isdigit():
+            return
+
+        raw_type = str(obj.get("deviceType") or "").strip().lower()
+        role = str(obj.get("role") or "").strip().lower()
+        if raw_type in ("android", "windows"):
+            device_type = raw_type
+        elif role == "pc_client":
+            device_type = "windows"
+        else:
+            device_type = "android"
+
+        default_port = HTTP_PORT if device_type == "windows" else 8080
+        try:
+            port = int(obj.get("port") or default_port)
+        except (TypeError, ValueError):
+            port = default_port
+        if not (1 <= port <= 65535):
+            return
+
+        fallback_name = "Windows PC" if device_type == "windows" else "Android"
+        device_name = str(obj.get("deviceName") or obj.get("name") or "").strip() or fallback_name
+
+        now = time.monotonic()
+        changed = False
+        with self._nearby_lock:
+            prev = self._nearby_devices.get(ip)
+            entry = {
+                "ip": ip,
+                "port": port,
+                "pin": pin,
+                "deviceName": device_name,
+                "deviceType": device_type,
+                "last_seen": now,
+            }
+            if prev is None or (
+                prev["pin"] != pin
+                or prev["port"] != port
+                or prev["deviceName"] != device_name
+                or prev["deviceType"] != device_type
+            ):
+                changed = True
+            self._nearby_devices[ip] = entry
+
+        if changed:
+            self._emit("nearby_devices_updated", self.nearby_devices_snapshot())
+
+    def _prune_expired_nearby(self) -> None:
+        now = time.monotonic()
+        removed = False
+        with self._nearby_lock:
+            expired = [ip for ip, d in self._nearby_devices.items() if now - d["last_seen"] > NEARBY_TTL_SEC]
+            for ip in expired:
+                self._nearby_devices.pop(ip, None)
+                removed = True
+        if removed:
+            self._emit("nearby_devices_updated", self.nearby_devices_snapshot())
+
+    def find_nearby_by_pin(self, pin: str) -> Optional[dict[str, Any]]:
+        clean = (pin or "").strip()
+        if len(clean) != 5 or not clean.isdigit():
+            return None
+        self._prune_expired_nearby()
+        with self._nearby_lock:
+            for d in self._nearby_devices.values():
+                if d.get("pin") == clean:
+                    return {
+                        "ip": d["ip"],
+                        "port": d["port"],
+                        "pin": d["pin"],
+                        "deviceName": d["deviceName"],
+                        "deviceType": d["deviceType"],
+                    }
+        return None
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
@@ -387,7 +519,7 @@ class WendyDropServer:
             self._thread.join(timeout=3.0)
 
     def _run_thread(self) -> None:
-        loop = asyncio.new_event_loop()
+        loop = asyncio.SelectorEventLoop() if os.name == "nt" else asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
         try:
@@ -435,6 +567,14 @@ class WendyDropServer:
     async def _shutdown_async(self) -> None:
         if self._beacon_task:
             self._beacon_task.cancel()
+        if self._client_task:
+            self._client_task.cancel()
+        if self._client_ws is not None:
+            try:
+                await self._client_ws.close()
+            except Exception:
+                pass
+            self._client_ws = None
         for ws in list(self._ws_clients.keys()):
             try:
                 await ws.close()
@@ -456,6 +596,7 @@ class WendyDropServer:
 
     async def _udp_beacon_loop(self) -> None:
         tick = 0
+        probe_bytes = b"WENDYDROP_DISCOVER"
         while not self._stop_event.is_set():
             if tick % 10 == 0:
                 self.refresh_network()
@@ -464,28 +605,34 @@ class WendyDropServer:
             payload = self.beacon_bytes()
             targets = {self.broadcast_ip, "255.255.255.255"}
 
-            # Send via bound UDP listener if available
             if self._udp_transport is not None:
                 for target in targets:
                     try:
                         self._udp_transport.sendto(payload, (target, UDP_PORT))
+                        self._udp_transport.sendto(probe_bytes, (target, UDP_PORT))
                     except OSError:
                         pass
 
-            # Also send via socket bound to real local_ip so Windows routes 255.255.255.255 via Wi-Fi/LAN
             if self.local_ip and self.local_ip != "127.0.0.1":
                 try:
                     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                        if hasattr(socket, "SIO_UDP_CONNRESET"):
+                            try:
+                                s.ioctl(socket.SIO_UDP_CONNRESET, False)
+                            except OSError:
+                                pass
                         s.bind((self.local_ip, 0))
                         for target in targets:
                             try:
                                 s.sendto(payload, (target, UDP_PORT))
+                                s.sendto(probe_bytes, (target, UDP_PORT))
                             except OSError:
                                 pass
                 except OSError:
                     pass
 
+            self._prune_expired_nearby()
             await asyncio.sleep(1.0)
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
@@ -493,6 +640,13 @@ class WendyDropServer:
 
     def _participants_snapshot(self) -> list[dict[str, Any]]:
         items = [{"name": self.pc_name, "role": "pc_client", "is_self": True}]
+        if self._client_ws is not None and self._client_target is not None:
+            ip, _port, name = self._client_target
+            items.append({"name": name, "role": "host", "ip": ip, "is_self": False})
+            extra = max(0, self._client_online_count - 2)
+            for idx in range(extra):
+                items.append({"name": f"Участник #{idx + 1}", "role": "peer", "is_self": False})
+            return items
         for info in self._ws_clients.values():
             items.append(
                 {
@@ -505,23 +659,156 @@ class WendyDropServer:
         return items
 
     def _emit_connection_state(self) -> None:
-        connected = len(self._ws_clients) > 0
+        is_client_connected = self._client_ws is not None and not self._client_ws.closed
+        connected = len(self._ws_clients) > 0 or is_client_connected
         participants = self._participants_snapshot()
         primary = self._primary_device_name
-        for info in self._ws_clients.values():
-            if info.get("name"):
-                primary = info["name"]
-                break
+        if is_client_connected and self._client_target is not None:
+            primary = self._client_target[2]
+        else:
+            for info in self._ws_clients.values():
+                if info.get("name"):
+                    primary = info["name"]
+                    break
         self._emit(
             "connection_changed",
             {
                 "connected": connected,
+                "online_count": len(participants),
                 "device_name": primary,
                 "participants": participants,
             },
         )
 
+    async def _connect_ws_async(self, ip: str, port: int, pin: str, device_name: str) -> None:
+        await self._close_all_ws()
+        ws_url = f"ws://{ip}:{port}/ws?pin={quote(pin)}&name={quote(self.pc_name)}"
+        timeout = aiohttp.ClientTimeout(total=None, connect=8)
+        current = asyncio.current_task()
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.ws_connect(ws_url, heartbeat=20.0, max_msg_size=64 * 1024 * 1024) as ws:
+                    self._client_ws = ws
+                    self._client_target = (ip, port, device_name)
+                    self._client_online_count = 2
+                    self._emit_connection_state()
+
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            self._process_client_ws_text(ip, port, device_name, msg.data)
+                        elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
+                            break
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self._emit("client_connect_error", f"Не удалось подключиться к {device_name}: {exc}")
+        finally:
+            if self._client_task is current:
+                self._client_task = None
+            self._client_ws = None
+            self._client_target = None
+            self._client_online_count = 1
+            self._emit_connection_state()
+
+    def connect_to_nearby_device(self, ip: str, port: int, pin: str, device_name: str) -> None:
+        """Connect as WebSocket client to a discovered Android Hub or Windows room."""
+        loop = self._loop
+        if not loop or not loop.is_running():
+            return
+
+        def _spawn() -> None:
+            if self._client_task is not None:
+                self._client_task.cancel()
+            self._client_task = asyncio.create_task(self._connect_ws_async(ip, port, pin, device_name))
+
+        loop.call_soon_threadsafe(_spawn)
+
+    def connect_by_pin(self, pin: str) -> None:
+        """Find an active UDP beacon on port 45678 matching the 5-digit PIN and connect."""
+        clean = "".join(ch for ch in (pin or "") if ch.isdigit())[:5]
+        if len(clean) != 5:
+            self._emit("client_connect_error", "Введите 5-значный PIN-код")
+            return
+        loop = self._loop
+        if not loop or not loop.is_running():
+            self._emit("client_connect_error", "Комната с таким PIN не найдена в Wi-Fi")
+            return
+
+        async def _find_and_connect() -> None:
+            target = self.find_nearby_by_pin(clean)
+            if target is None and self._udp_transport is not None:
+                for dst in {self.broadcast_ip, "255.255.255.255"}:
+                    try:
+                        self._udp_transport.sendto(b"WENDYDROP_DISCOVER", (dst, UDP_PORT))
+                    except OSError:
+                        pass
+                for _ in range(7):
+                    await asyncio.sleep(0.1)
+                    target = self.find_nearby_by_pin(clean)
+                    if target is not None:
+                        break
+            if target is None:
+                self._emit("client_connect_error", "Комната с таким PIN не найдена в Wi-Fi")
+                return
+            await self._connect_ws_async(
+                ip=str(target["ip"]),
+                port=int(target.get("port") or HTTP_PORT),
+                pin=clean,
+                device_name=str(target.get("deviceName") or "Устройство"),
+            )
+
+        def _spawn() -> None:
+            if self._client_task is not None:
+                self._client_task.cancel()
+            self._client_task = asyncio.create_task(_find_and_connect())
+
+        loop.call_soon_threadsafe(_spawn)
+
+    def _process_client_ws_text(self, ip: str, port: int, device_name: str, raw: str) -> None:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(data, dict):
+            return
+
+        msg_type = str(data.get("type", "")).lower()
+        if msg_type == "online_count":
+            try:
+                self._client_online_count = max(1, int(data.get("count", 2)))
+            except (TypeError, ValueError):
+                self._client_online_count = 2
+            self._emit_connection_state()
+            return
+
+        if msg_type == "history_sync":
+            messages = data.get("messages")
+            if isinstance(messages, list):
+                enriched = [self._enrich_hub_file_url(m, ip, port) for m in messages if isinstance(m, dict)]
+                self._emit("history_sync", enriched)
+            return
+
+        if msg_type in ("text", "message", "chat"):
+            self._emit("ws_message", data)
+            return
+
+        if msg_type == "file":
+            self._emit("ws_message", self._enrich_hub_file_url(data, ip, port))
+
+    def _enrich_hub_file_url(self, msg: dict[str, Any], ip: str, port: int) -> dict[str, Any]:
+        mtype = str(msg.get("type", "")).lower()
+        fname = msg.get("filename") or msg.get("fileName")
+        if (mtype == "file" or fname) and not (msg.get("url") or msg.get("fileUrl") or msg.get("downloadUrl")):
+            copy_msg = dict(msg)
+            copy_msg["url"] = f"http://{ip}:{port}/files/{quote(str(fname))}"
+            return copy_msg
+        return msg
+
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        q_pin = (request.query.get("pin") or "").strip()
+        if q_pin and q_pin != self.pin:
+            return web.Response(status=403, text="Invalid PIN")
+
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=64 * 1024 * 1024)
         await ws.prepare(request)
 
@@ -560,7 +847,6 @@ class WendyDropServer:
 
         msg_type = str(data.get("type", "")).lower()
 
-        # Update device name if present in handshake or metadata
         sender_name = data.get("deviceName") or data.get("device") or data.get("name") or data.get("sender")
         if msg_type in ("hello", "handshake", "join", "device_info", "init"):
             if isinstance(sender_name, str) and sender_name.strip():
@@ -625,7 +911,8 @@ class WendyDropServer:
         return payload
 
     def register_outgoing_file(self, file_path: Path, msg_id: Optional[str] = None) -> dict[str, Any]:
-        """Index an outgoing PC file without copying it, and return metadata + URL."""
+        """Index an outgoing PC file (or stream upload to connected Android Hub if in client mode)."""
+        card_id = msg_id or str(uuid.uuid4())
         with self._served_lock:
             served_name = sanitize_filename(file_path.name)
             existing = self._served_files.get(served_name)
@@ -645,15 +932,71 @@ class WendyDropServer:
         url = f"http://{self.local_ip}:{HTTP_PORT}/files/{quote(served_name)}"
         payload = {
             "type": "file",
-            "id": msg_id or str(uuid.uuid4()),
+            "id": card_id,
             "sender": self.pc_name,
             "filename": served_name,
             "size": size,
             "url": url,
             "timestamp": int(time.time() * 1000),
         }
-        self._schedule_broadcast(payload)
+
+        if self._client_ws is not None and not self._client_ws.closed and self._client_target is not None:
+            hub_ip, hub_port, _ = self._client_target
+            self._schedule_hub_upload(file_path, served_name, size, card_id, hub_ip, hub_port)
+        else:
+            self._schedule_broadcast(payload)
         return payload
+
+    def _schedule_hub_upload(
+        self,
+        file_path: Path,
+        filename: str,
+        size: int,
+        card_id: str,
+        hub_ip: str,
+        hub_port: int,
+    ) -> None:
+        loop = self._loop
+        if not loop or not loop.is_running():
+            return
+
+        async def _upload() -> None:
+            async def _file_gen():
+                sent = 0
+                last_emit = 0.0
+                with open(file_path, "rb") as f:
+                    while True:
+                        chunk = f.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        sent += len(chunk)
+                        now = time.monotonic()
+                        if now - last_emit >= 0.08:
+                            last_emit = now
+                            self._emit("transfer_progress", {"id": card_id, "done": sent, "total": size})
+                        yield chunk
+
+            try:
+                timeout = aiohttp.ClientTimeout(total=None, connect=10)
+                headers = {
+                    "X-Filename": quote(filename),
+                    "X-Sender": quote(self.pc_name),
+                    "X-Message-Id": card_id,
+                    "Content-Length": str(size),
+                }
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(
+                        f"http://{hub_ip}:{hub_port}/upload?filename={quote(filename)}",
+                        data=_file_gen(),
+                        headers=headers,
+                    ) as resp:
+                        if resp.status >= 400:
+                            raise RuntimeError(f"HTTP {resp.status}")
+                self._emit("transfer_progress", {"id": card_id, "done": size, "total": size})
+            except Exception as exc:
+                self._emit("remote_file_error", {"id": card_id, "error": str(exc)})
+
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(_upload()))
 
     def disconnect_all(self) -> None:
         loop = self._loop
@@ -661,6 +1004,18 @@ class WendyDropServer:
             loop.call_soon_threadsafe(lambda: asyncio.create_task(self._close_all_ws()))
 
     async def _close_all_ws(self) -> None:
+        current = asyncio.current_task()
+        if self._client_task is not None and self._client_task is not current:
+            self._client_task.cancel()
+            self._client_task = None
+        if self._client_ws is not None:
+            try:
+                await self._client_ws.close()
+            except Exception:
+                pass
+            self._client_ws = None
+        self._client_target = None
+
         for ws in list(self._ws_clients.keys()):
             try:
                 await ws.close()
@@ -676,6 +1031,12 @@ class WendyDropServer:
 
     async def _broadcast_json(self, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False)
+        if self._client_ws is not None and not self._client_ws.closed:
+            try:
+                await self._client_ws.send_str(raw)
+            except Exception:
+                pass
+
         dead: list[web.WebSocketResponse] = []
         for ws in list(self._ws_clients.keys()):
             try:
@@ -689,7 +1050,7 @@ class WendyDropServer:
 
     async def _handle_upload(self, request: web.Request) -> web.Response:
         content_type = request.headers.get("Content-Type", "")
-        sender = request.headers.get("X-Sender") or request.query.get("sender") or self._primary_device_name
+        sender = unquote(request.headers.get("X-Sender") or request.query.get("sender") or self._primary_device_name)
         saved_results: list[dict[str, Any]] = []
 
         if "multipart/form-data" in content_type.lower():
@@ -699,7 +1060,6 @@ class WendyDropServer:
                 if part is None:
                     break
                 if part.filename is None and part.name != "file":
-                    # Optional metadata field (e.g., sender)
                     if part.name == "sender":
                         try:
                             val = (await part.text()).strip()
@@ -772,7 +1132,6 @@ class WendyDropServer:
                     }
                 )
         else:
-            # Raw binary stream upload
             raw_name = (
                 request.headers.get("X-Filename")
                 or request.query.get("filename")
@@ -931,14 +1290,12 @@ class WendyDropServer:
         card_id: str,
         on_done: Optional[Callable[[Optional[Path], Optional[str]], None]] = None,
     ) -> None:
-        """Download a remote file (e.g. from history_sync) into Downloads\\WendyDrop asynchronously."""
+        """Download a remote file into Downloads\\WendyDrop asynchronously."""
         loop = self._loop
         if not loop or not loop.is_running():
             return
 
         async def _worker() -> None:
-            import aiohttp
-
             target_path = unique_target_path(self.downloads_dir, filename)
             try:
                 timeout = aiohttp.ClientTimeout(total=None, connect=10)
@@ -985,8 +1342,6 @@ class WendyDropServer:
             return
 
         async def _worker() -> None:
-            import aiohttp
-
             try:
                 timeout = aiohttp.ClientTimeout(total=8, connect=4)
                 async with aiohttp.ClientSession(timeout=timeout) as session:
