@@ -1,0 +1,6 @@
+{
+  "name": "WendyDrop",
+  "description": "Local multi-user Wi-Fi hub for Android phones and Windows PC (WendyDrop.exe) with persistent chat history, QR/PIN pairing, and streaming file transfers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

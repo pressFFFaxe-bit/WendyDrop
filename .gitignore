@@ -1,0 +1,28 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+*.keystore
+*.jks
+.env
+
+# Compiled binaries
+*.apk
+*.aab
+*.exe
+
+# Python / Windows
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+*.spec
+*.ico
+
+# IDE / OS
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
